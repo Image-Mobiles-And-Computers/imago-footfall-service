@@ -34,14 +34,46 @@ export const createWalkIn = async (req: AuthRequest, res: Response) => {
     const seq = String((countRows[0]?.c || 0) + 1).padStart(3, '0');
     const sessionNumber = `WIN-${todayStr}-${seq}`;
 
-    // 2. Determine customer type
+    // 2. Determine customer type & check VIP Roster
     let customerType = 'ANONYMOUS';
-    if (customer_phone && customer_phone.trim().length >= 10) {
-      const [history]: any = await connection.query(
-        'SELECT COUNT(*) as visits FROM retail_walkin_sessions WHERE customer_phone = ?',
-        [customer_phone.trim()]
-      );
-      customerType = (history[0]?.visits > 0) ? 'RETURNING' : 'NEW';
+    const cleanPhone = customer_phone?.trim();
+    if (cleanPhone && cleanPhone.length >= 10) {
+      try {
+        const [vipRows]: any = await connection.query(`
+          SELECT client_id, customer_name, vip_tier FROM imago_npl_db.npl_branch_vip_clients
+          WHERE RIGHT(REPLACE(REPLACE(customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(?, ' ', ''), '+91', ''), 10)
+          LIMIT 1
+        `, [cleanPhone]);
+
+        if (vipRows && vipRows.length > 0) {
+          customerType = 'VIP';
+          await connection.query(
+            'UPDATE imago_npl_db.npl_branch_vip_clients SET last_walkin_at = NOW(), updated_at = NOW() WHERE client_id = ?',
+            [vipRows[0].client_id]
+          );
+        } else {
+          const [history]: any = await connection.query(
+            'SELECT COUNT(*) as visits FROM retail_walkin_sessions WHERE customer_phone = ?',
+            [cleanPhone]
+          );
+          customerType = (history[0]?.visits > 0) ? 'RETURNING' : 'NEW';
+
+          // Auto-enroll new customer into VIP Roster as SHOWROOM VIP
+          const clientId = `bcl-${uuidv4().slice(0, 8)}`;
+          await connection.query(`
+            INSERT IGNORE INTO imago_npl_db.npl_branch_vip_clients (
+              client_id, customer_name, customer_phone, branch_code, vip_tier, source, historical_spend, loyalty_points_balance, last_walkin_at, is_active
+            ) VALUES (?, ?, ?, ?, 'SHOWROOM VIP', 'SHOWROOM_WALKIN', 0, 0, NOW(), 1)
+          `, [
+            clientId,
+            customer_name?.trim() || 'Walk-In Customer',
+            cleanPhone,
+            req.user?.branch_id || targetBranchId
+          ]);
+        }
+      } catch (err) {
+        console.warn('[Walkin] VIP check / enrollment note:', (err as any).message);
+      }
     }
 
     const sessionId = uuidv4();
@@ -117,8 +149,13 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
              t.product_sku as ho_product_sku,
              t.mrp as ho_mrp,
              t.discount_reason as ho_discount_reason,
-             GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), t.expires_at)) as ho_sla_remaining_seconds
+             GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), t.expires_at)) as ho_sla_remaining_seconds,
+             vip.vip_tier as vip_tier,
+             vip.loyalty_points_balance as loyalty_points_balance,
+             vip.historical_spend as vip_historical_spend
       FROM retail_walkin_sessions s
+      LEFT JOIN imago_npl_db.npl_branch_vip_clients vip
+        ON (s.customer_phone IS NOT NULL AND RIGHT(REPLACE(REPLACE(s.customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(vip.customer_phone, ' ', ''), '+91', ''), 10))
       LEFT JOIN (
         SELECT t1.*
         FROM ho_price_exception_requests t1
@@ -423,8 +460,13 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
              t.label as lost_reason_label,
              lo.requested_sku as intent_sku_name,
              lo.competitor_price,
-             lo.notes as lost_notes
+             lo.notes as lost_notes,
+             vip.vip_tier as vip_tier,
+             vip.loyalty_points_balance as loyalty_points_balance,
+             vip.historical_spend as vip_historical_spend
       FROM retail_walkin_sessions s
+      LEFT JOIN imago_npl_db.npl_branch_vip_clients vip
+        ON (s.customer_phone IS NOT NULL AND RIGHT(REPLACE(REPLACE(s.customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(vip.customer_phone, ' ', ''), '+91', ''), 10))
       LEFT JOIN retail_conversions c ON s.id = c.session_id
       LEFT JOIN retail_lost_opportunities lo ON s.id = lo.session_id
       LEFT JOIN retail_reason_taxonomies t ON lo.taxonomy_id = t.id

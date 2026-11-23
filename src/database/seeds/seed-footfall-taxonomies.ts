@@ -171,7 +171,7 @@ export async function seedProducts(connection: any): Promise<number> {
           brand.id,
           category.id,
           brand.name,
-          category.code.toUpperCase().replace(/\s+/g, '_'),
+          ((category as any).code || category.name).toUpperCase().replace(/\s+/g, '_'),
           p.model_name + (p.default_variant ? ' ' + p.default_variant : ''),
           trackingType,
           hsnCode,

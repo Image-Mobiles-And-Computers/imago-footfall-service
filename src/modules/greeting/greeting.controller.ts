@@ -69,25 +69,68 @@ export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
     const cleanPhone = customer_phone?.trim();
 
     if (cleanPhone && cleanPhone.length >= 10) {
-      const [history]: any = await connection.query(`
-        SELECT 
-          COUNT(DISTINCT ws.id) as visits,
-          COALESCE(SUM(c.invoice_amount), 0) as total_spent
-        FROM retail_walkin_sessions ws
-        LEFT JOIN retail_conversions c ON ws.id = c.session_id
-        WHERE ws.customer_phone = ?
-      `, [cleanPhone]);
+      // 3a. Check master VIP Client Roster first
+      try {
+        const [vipRows]: any = await connection.query(`
+          SELECT client_id, customer_name, vip_tier FROM imago_npl_db.npl_branch_vip_clients
+          WHERE RIGHT(REPLACE(REPLACE(customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(?, ' ', ''), '+91', ''), 10)
+          LIMIT 1
+        `, [cleanPhone]);
 
-      const visits = Number(history[0]?.visits) || 0;
-      const totalSpent = Number(history[0]?.total_spent) || 0;
+        if (vipRows && vipRows.length > 0) {
+          customerType = 'VIP';
+          isVip = true;
+          await connection.query(
+            'UPDATE imago_npl_db.npl_branch_vip_clients SET last_walkin_at = NOW(), updated_at = NOW() WHERE client_id = ?',
+            [vipRows[0].client_id]
+          );
+        }
+      } catch (vipErr) {
+        console.warn('[Greeting] Cross-DB VIP lookup note:', (vipErr as any).message);
+      }
 
-      if (visits >= 3 || totalSpent >= 75000) {
-        customerType = 'VIP';
-        isVip = true;
-      } else if (visits > 0) {
-        customerType = 'RETURNING';
-      } else {
-        customerType = 'NEW';
+      // 3b. If not in VIP Roster, evaluate store historical walkin conversion spend
+      if (!isVip) {
+        const [history]: any = await connection.query(`
+          SELECT 
+            COUNT(DISTINCT ws.id) as visits,
+            COALESCE(SUM(c.invoice_amount), 0) as total_spent
+          FROM retail_walkin_sessions ws
+          LEFT JOIN retail_conversions c ON ws.id = c.session_id
+          WHERE ws.customer_phone = ?
+        `, [cleanPhone]);
+
+        const visits = Number(history[0]?.visits) || 0;
+        const totalSpent = Number(history[0]?.total_spent) || 0;
+
+        if (visits >= 3 || totalSpent >= 50000) {
+          customerType = 'VIP';
+          isVip = true;
+        } else if (visits > 0) {
+          customerType = 'RETURNING';
+        } else {
+          customerType = 'NEW';
+        }
+
+        // Auto-enroll new or returning customer into VIP Roster as SHOWROOM VIP
+        try {
+          const clientId = `bcl-${uuidv4().slice(0, 8)}`;
+          await connection.query(`
+            INSERT IGNORE INTO imago_npl_db.npl_branch_vip_clients (
+              client_id, customer_name, customer_phone, branch_code, vip_tier, source, historical_spend, loyalty_points_balance, last_walkin_at, is_active
+            ) VALUES (?, ?, ?, ?, ?, 'SHOWROOM_WALKIN', ?, ?, NOW(), 1)
+          `, [
+            clientId,
+            customer_name?.trim() || 'Walk-In Customer',
+            cleanPhone,
+            req.user?.branch_id || targetBranchId,
+            totalSpent >= 150000 ? 'PLATINUM' : totalSpent >= 50000 ? 'GOLD PROSPECT' : 'SHOWROOM VIP',
+            totalSpent,
+            Math.floor(totalSpent / 100)
+          ]);
+        } catch (enrollErr) {
+          console.warn('[Greeting] Auto-enrollment note:', (enrollErr as any).message);
+        }
       }
     }
 
