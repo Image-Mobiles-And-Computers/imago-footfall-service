@@ -5,7 +5,8 @@ import {
   getTaxonomies, createTaxonomy, updateTaxonomy, deleteTaxonomy,
   getProducts, getProductById, createProduct, updateProduct, deleteProduct,
   resetMasterCatalog,
-  getAddons, getAddonById, createAddon, updateAddon, toggleAddonStatus, deleteAddon
+  getAddons, getAddonById, createAddon, updateAddon, toggleAddonStatus, deleteAddon,
+  getHardwareFaults, getHardwareFaultById, createHardwareFault, updateHardwareFault, deleteHardwareFault
 } from './catalog.controller';
 import { authenticateJwt, requirePermission } from '../../middleware/auth';
 
@@ -20,6 +21,8 @@ router.get('/products', getProducts);
 router.get('/products/:id', getProductById);
 router.get('/addons', getAddons);
 router.get('/addons/:id', getAddonById);
+router.get('/hardware-faults', getHardwareFaults);
+router.get('/hardware-faults/:id', getHardwareFaultById);
 
 // Protected Brand Master CRUD
 router.post('/brands', authenticateJwt, requirePermission('catalog:manage'), createBrand);
@@ -46,6 +49,11 @@ router.post('/addons', authenticateJwt, requirePermission('catalog:manage'), cre
 router.put('/addons/:id', authenticateJwt, requirePermission('catalog:manage'), updateAddon);
 router.patch('/addons/:id/toggle', authenticateJwt, requirePermission('catalog:manage'), toggleAddonStatus);
 router.delete('/addons/:id', authenticateJwt, requirePermission('catalog:manage'), deleteAddon);
+
+// Protected Hardware Faults & Symptoms CRUD (Track 32)
+router.post('/hardware-faults', authenticateJwt, requirePermission('catalog:manage'), createHardwareFault);
+router.put('/hardware-faults/:id', authenticateJwt, requirePermission('catalog:manage'), updateHardwareFault);
+router.delete('/hardware-faults/:id', authenticateJwt, requirePermission('catalog:manage'), deleteHardwareFault);
 
 // Super Admin Reset / Seed Re-sync
 router.post('/admin/reset-taxonomies', authenticateJwt, requirePermission('catalog:manage'), resetMasterCatalog);

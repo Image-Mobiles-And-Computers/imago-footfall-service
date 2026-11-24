@@ -882,3 +882,114 @@ export const deleteAddon = async (req: Request, res: Response) => {
   }
 };
 
+// ── Hardware Faults & Symptoms Master (Track 32 Phase 6) ──
+export const getHardwareFaults = async (req: Request, res: Response) => {
+  try {
+    const { categoryId, search } = req.query;
+    let sql = `
+      SELECT f.*, c.name as category_name, c.code as category_code
+      FROM retail_hardware_faults f
+      LEFT JOIN retail_category_master c ON f.category_id = c.id
+      WHERE 1=1
+    `;
+    const params: any[] = [];
+    if (categoryId && categoryId !== 'ALL') {
+      sql += ' AND (f.category_id = ? OR c.code = ?)';
+      params.push(categoryId, categoryId);
+    }
+    if (search) {
+      sql += ' AND (f.fault_code LIKE ? OR f.fault_name LIKE ? OR f.typical_symptom LIKE ?)';
+      const q = `%${search}%`;
+      params.push(q, q, q);
+    }
+    sql += ' ORDER BY f.created_at ASC';
+    const [rows]: any = await pool.query(sql, params);
+    res.json({ success: true, count: rows.length, data: rows });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to fetch hardware faults', error: error.message });
+  }
+};
+
+export const getHardwareFaultById = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const [rows]: any = await pool.query(
+      `SELECT f.*, c.name as category_name, c.code as category_code
+       FROM retail_hardware_faults f
+       LEFT JOIN retail_category_master c ON f.category_id = c.id
+       WHERE f.id = ?`,
+      [id]
+    );
+    if (!rows[0]) return res.status(404).json({ success: false, message: 'Hardware fault not found' });
+    res.json({ success: true, data: rows[0] });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to fetch fault', error: error.message });
+  }
+};
+
+export const createHardwareFault = async (req: Request, res: Response) => {
+  try {
+    const { fault_code, fault_name, category_id, severity = 'MEDIUM', typical_symptom, recommended_service_code } = req.body;
+    if (!fault_code || !fault_name || !category_id) {
+      return res.status(400).json({ success: false, message: 'fault_code, fault_name, and category_id are mandatory' });
+    }
+    const id = `flt-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    await pool.query(
+      `INSERT INTO retail_hardware_faults (id, fault_code, fault_name, category_id, severity, typical_symptom, recommended_service_code, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+      [id, fault_code.toUpperCase().trim(), fault_name.trim(), category_id, severity, typical_symptom || null, recommended_service_code || null]
+    );
+    const [created]: any = await pool.query('SELECT * FROM retail_hardware_faults WHERE id = ?', [id]);
+    res.status(201).json({ success: true, message: 'Hardware fault created successfully', data: created[0] });
+  } catch (error: any) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, message: 'A fault with this code already exists' });
+    }
+    res.status(500).json({ success: false, message: 'Failed to create hardware fault', error: error.message });
+  }
+};
+
+export const updateHardwareFault = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { fault_code, fault_name, category_id, severity, typical_symptom, recommended_service_code, is_active } = req.body;
+    await pool.query(
+      `UPDATE retail_hardware_faults
+       SET fault_code = COALESCE(?, fault_code),
+           fault_name = COALESCE(?, fault_name),
+           category_id = COALESCE(?, category_id),
+           severity = COALESCE(?, severity),
+           typical_symptom = COALESCE(?, typical_symptom),
+           recommended_service_code = COALESCE(?, recommended_service_code),
+           is_active = COALESCE(?, is_active),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [
+        fault_code ? fault_code.toUpperCase().trim() : null,
+        fault_name ? fault_name.trim() : null,
+        category_id || null,
+        severity || null,
+        typical_symptom || null,
+        recommended_service_code || null,
+        is_active !== undefined ? Boolean(is_active) : null,
+        id
+      ]
+    );
+    const [updated]: any = await pool.query('SELECT * FROM retail_hardware_faults WHERE id = ?', [id]);
+    res.json({ success: true, message: 'Hardware fault updated successfully', data: updated[0] });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to update hardware fault', error: error.message });
+  }
+};
+
+export const deleteHardwareFault = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await pool.query('DELETE FROM retail_hardware_faults WHERE id = ?', [id]);
+    res.json({ success: true, message: 'Hardware fault deleted successfully' });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to delete hardware fault', error: error.message });
+  }
+};
+
+

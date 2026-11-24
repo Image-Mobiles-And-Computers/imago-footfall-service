@@ -41,6 +41,7 @@ app.get('/health', async (req: Request, res: Response) => {
 });
 
 // Domain Routes
+app.use('/api/catalog', catalogRoutes);
 app.use('/api/footfall', catalogRoutes);
 app.use('/api/footfall', walkinRoutes);
 app.use('/api/footfall', webhookRoutes);
