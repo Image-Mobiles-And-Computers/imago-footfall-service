@@ -147,3 +147,25 @@ export const requirePermission = (permissionCode: string) => {
     });
   };
 };
+
+export const requireAnyPermission = (permissionCodes: string[]) => {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ success: false, message: 'Unauthenticated.' });
+      return;
+    }
+    if (req.user.roles.includes('SUPER_ADMIN')) {
+      next();
+      return;
+    }
+    const perms = req.user.permissions || [];
+    if (permissionCodes.some(code => perms.includes(code))) {
+      next();
+      return;
+    }
+    res.status(403).json({
+      success: false,
+      message: `Forbidden. Requires one of: [${permissionCodes.join(', ')}]`
+    });
+  };
+};

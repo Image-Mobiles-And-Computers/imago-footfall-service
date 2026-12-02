@@ -6,9 +6,10 @@ import {
   getProducts, getProductById, createProduct, updateProduct, deleteProduct,
   resetMasterCatalog,
   getAddons, getAddonById, createAddon, updateAddon, toggleAddonStatus, deleteAddon,
-  getHardwareFaults, getHardwareFaultById, createHardwareFault, updateHardwareFault, deleteHardwareFault
+  getHardwareFaults, getHardwareFaultById, createHardwareFault, updateHardwareFault, deleteHardwareFault,
+  getOemBays, createOemBay, updateOemBay, deleteOemBay
 } from './catalog.controller';
-import { authenticateJwt, requirePermission } from '../../middleware/auth';
+import { authenticateJwt, requirePermission, requireAnyPermission } from '../../middleware/auth';
 
 const router = Router();
 
@@ -23,6 +24,7 @@ router.get('/addons', getAddons);
 router.get('/addons/:id', getAddonById);
 router.get('/hardware-faults', getHardwareFaults);
 router.get('/hardware-faults/:id', getHardwareFaultById);
+router.get('/oem-bays', getOemBays);
 
 // Protected Brand Master CRUD
 router.post('/brands', authenticateJwt, requirePermission('catalog:manage'), createBrand);
@@ -54,6 +56,11 @@ router.delete('/addons/:id', authenticateJwt, requirePermission('catalog:manage'
 router.post('/hardware-faults', authenticateJwt, requirePermission('catalog:manage'), createHardwareFault);
 router.put('/hardware-faults/:id', authenticateJwt, requirePermission('catalog:manage'), updateHardwareFault);
 router.delete('/hardware-faults/:id', authenticateJwt, requirePermission('catalog:manage'), deleteHardwareFault);
+
+// Protected Showroom OEM Bays & Planogram Standards Master CRUD
+router.post('/oem-bays', authenticateJwt, requireAnyPermission(['catalog:manage', 'audit:asset:verify', 'audit:session:manage']), createOemBay);
+router.put('/oem-bays/:id', authenticateJwt, requireAnyPermission(['catalog:manage', 'audit:asset:verify', 'audit:session:manage']), updateOemBay);
+router.delete('/oem-bays/:id', authenticateJwt, requireAnyPermission(['catalog:manage', 'audit:session:manage']), deleteOemBay);
 
 // Super Admin Reset / Seed Re-sync
 router.post('/admin/reset-taxonomies', authenticateJwt, requirePermission('catalog:manage'), resetMasterCatalog);

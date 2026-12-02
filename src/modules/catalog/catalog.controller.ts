@@ -992,4 +992,288 @@ export const deleteHardwareFault = async (req: Request, res: Response) => {
   }
 };
 
+// ==============================================================================
+// 7. SHOWROOM OEM BAYS & PLANOGRAM STANDARDS MASTER
+// ==============================================================================
+
+const DEFAULT_PHOTO_ANGLES = ['Front View', 'Main OEM Bay', 'Accessory Wall', 'Cash Counter'];
+
+export const getOemBays = async (req: Request, res: Response) => {
+  try {
+    const { branch_id, brand_id, include_inactive } = req.query;
+    const conditions: string[] = [];
+    const params: any[] = [];
+
+    if (!include_inactive || include_inactive !== 'true') {
+      conditions.push('ob.is_active = TRUE');
+    }
+    if (branch_id && branch_id !== 'ALL') {
+      conditions.push('(ob.branch_id = ? OR br.code = ? OR br.id = ?)');
+      params.push(branch_id, branch_id, branch_id);
+    }
+    if (brand_id && brand_id !== 'ALL') {
+      conditions.push('(ob.brand_id = ? OR bm.code = ?)');
+      params.push(brand_id, brand_id);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const [rows]: any = await pool.query(
+      `SELECT
+        ob.*,
+        bm.code AS brand_code,
+        bm.name AS brand_name,
+        bm.tier AS brand_tier,
+        bm.category_focus AS brand_category_focus,
+        COALESCE(br.name, ob.branch_id) AS branch_name,
+        c.id AS contract_id,
+        c.fiscal_quarter,
+        c.rebate_percentage,
+        c.care_attach_target_percent,
+        c.mdf_per_unit
+      FROM retail_oem_showroom_bays ob
+      INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
+      LEFT JOIN imago_org_db.branches br ON (ob.branch_id = br.code OR ob.branch_id = br.id)
+      LEFT JOIN ho_brand_oem_contracts c ON (bm.id = c.brand_id AND c.is_active = 1)
+      ${whereClause}
+      ORDER BY ob.branch_id ASC, bm.display_order ASC, ob.bay_code ASC`,
+      params
+    );
+
+    const parsed = (rows || []).map((r: any) => ({
+      ...r,
+      requires_planogram_alignment: Boolean(r.requires_planogram_alignment),
+      requires_mrp_price_tags: Boolean(r.requires_mrp_price_tags),
+      requires_emi_rate_cards: Boolean(r.requires_emi_rate_cards),
+      requires_lighting_signage: Boolean(r.requires_lighting_signage),
+      is_active: Boolean(r.is_active),
+      required_photo_angles: (() => {
+        if (Array.isArray(r.required_photo_angles)) return r.required_photo_angles;
+        if (typeof r.required_photo_angles === 'string') {
+          try {
+            const p = JSON.parse(r.required_photo_angles);
+            if (Array.isArray(p) && p.length > 0) return p;
+          } catch {
+            // fallback
+          }
+        }
+        return DEFAULT_PHOTO_ANGLES;
+      })()
+    }));
+
+    res.json({ success: true, count: parsed.length, data: parsed });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to fetch OEM showroom bays', error: error.message });
+  }
+};
+
+export const createOemBay = async (req: Request, res: Response) => {
+  try {
+    const {
+      bay_code,
+      branch_id,
+      brand_id,
+      oem_program_name,
+      bay_zone_identifier,
+      bay_type = 'SHOP_IN_SHOP',
+      floor_location = null,
+      hero_sku_count_required = 6,
+      planogram_spec_notes = null,
+      requires_planogram_alignment = true,
+      requires_mrp_price_tags = true,
+      requires_emi_rate_cards = true,
+      approved_emi_partners = 'Bajaj Finserv, HDFC EasyEMI, Pine Labs',
+      requires_lighting_signage = true,
+      signage_spec = 'Backlit OEM Fascia + 4000K Overhead Spotlights',
+      required_photo_angles = DEFAULT_PHOTO_ANGLES,
+      audit_cadence = 'MONTHLY',
+      min_passing_score = 100
+    } = req.body;
+
+    if (!branch_id || !brand_id || !oem_program_name || !bay_zone_identifier) {
+      return res.status(400).json({
+        success: false,
+        message: 'branch_id, brand_id, oem_program_name, and bay_zone_identifier are required.'
+      });
+    }
+
+    const [brandRows]: any = await pool.query(
+      'SELECT id, code, name FROM retail_brand_master WHERE id = ? LIMIT 1',
+      [brand_id]
+    );
+    if (!brandRows.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'Selected brand does not exist in retail_brand_master.'
+      });
+    }
+
+    const brandCode = String(brandRows[0].code || 'OEM').slice(0, 4).toUpperCase();
+    const branchShort = String(branch_id).replace(/^BR-SH-|^BR-WH-/, '').slice(0, 3).toUpperCase();
+    const finalCode = bay_code
+      ? String(bay_code).trim().toUpperCase()
+      : `BAY-${branchShort}-${brandCode}-${Math.floor(10 + Math.random() * 89)}`;
+
+    const id = uuidv4();
+    const anglesJson = JSON.stringify(
+      Array.isArray(required_photo_angles) && required_photo_angles.length > 0
+        ? required_photo_angles
+        : DEFAULT_PHOTO_ANGLES
+    );
+
+    await pool.query(
+      `INSERT INTO retail_oem_showroom_bays (
+        id, bay_code, branch_id, brand_id, oem_program_name, bay_zone_identifier,
+        bay_type, floor_location, hero_sku_count_required, planogram_spec_notes,
+        requires_planogram_alignment, requires_mrp_price_tags, requires_emi_rate_cards,
+        approved_emi_partners, requires_lighting_signage, signage_spec,
+        required_photo_angles, audit_cadence, min_passing_score, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE)`,
+      [
+        id,
+        finalCode,
+        String(branch_id).trim(),
+        brand_id,
+        String(oem_program_name).trim(),
+        String(bay_zone_identifier).trim(),
+        bay_type,
+        floor_location ? String(floor_location).trim() : null,
+        Math.max(1, Number(hero_sku_count_required || 6)),
+        planogram_spec_notes ? String(planogram_spec_notes).trim() : null,
+        Boolean(requires_planogram_alignment),
+        Boolean(requires_mrp_price_tags),
+        Boolean(requires_emi_rate_cards),
+        approved_emi_partners ? String(approved_emi_partners).trim() : null,
+        Boolean(requires_lighting_signage),
+        signage_spec ? String(signage_spec).trim() : null,
+        anglesJson,
+        audit_cadence,
+        Math.min(100, Math.max(25, Number(min_passing_score || 100)))
+      ]
+    );
+
+    const [created]: any = await pool.query(
+      `SELECT ob.*, bm.code AS brand_code, bm.name AS brand_name, bm.tier AS brand_tier,
+              COALESCE(br.name, ob.branch_id) AS branch_name
+       FROM retail_oem_showroom_bays ob
+       INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
+       LEFT JOIN imago_org_db.branches br ON (ob.branch_id = br.code OR ob.branch_id = br.id)
+       WHERE ob.id = ?`,
+      [id]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: `OEM Showroom Bay ${finalCode} registered successfully.`,
+      data: created[0]
+    });
+  } catch (error: any) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, message: 'Bay code already exists. Please choose a unique code.' });
+    }
+    res.status(500).json({ success: false, message: 'Failed to create OEM showroom bay', error: error.message });
+  }
+};
+
+export const updateOemBay = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const {
+      bay_code,
+      branch_id,
+      brand_id,
+      oem_program_name,
+      bay_zone_identifier,
+      bay_type,
+      floor_location,
+      hero_sku_count_required,
+      planogram_spec_notes,
+      requires_planogram_alignment,
+      requires_mrp_price_tags,
+      requires_emi_rate_cards,
+      approved_emi_partners,
+      requires_lighting_signage,
+      signage_spec,
+      required_photo_angles,
+      audit_cadence,
+      min_passing_score,
+      is_active
+    } = req.body;
+
+    const [existing]: any = await pool.query('SELECT * FROM retail_oem_showroom_bays WHERE id = ?', [id]);
+    if (!existing.length) {
+      return res.status(404).json({ success: false, message: 'OEM showroom bay not found.' });
+    }
+
+    await pool.query(
+      `UPDATE retail_oem_showroom_bays
+       SET bay_code = COALESCE(?, bay_code),
+           branch_id = COALESCE(?, branch_id),
+           brand_id = COALESCE(?, brand_id),
+           oem_program_name = COALESCE(?, oem_program_name),
+           bay_zone_identifier = COALESCE(?, bay_zone_identifier),
+           bay_type = COALESCE(?, bay_type),
+           floor_location = COALESCE(?, floor_location),
+           hero_sku_count_required = COALESCE(?, hero_sku_count_required),
+           planogram_spec_notes = COALESCE(?, planogram_spec_notes),
+           requires_planogram_alignment = COALESCE(?, requires_planogram_alignment),
+           requires_mrp_price_tags = COALESCE(?, requires_mrp_price_tags),
+           requires_emi_rate_cards = COALESCE(?, requires_emi_rate_cards),
+           approved_emi_partners = COALESCE(?, approved_emi_partners),
+           requires_lighting_signage = COALESCE(?, requires_lighting_signage),
+           signage_spec = COALESCE(?, signage_spec),
+           required_photo_angles = COALESCE(?, required_photo_angles),
+           audit_cadence = COALESCE(?, audit_cadence),
+           min_passing_score = COALESCE(?, min_passing_score),
+           is_active = COALESCE(?, is_active),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [
+        bay_code ? String(bay_code).trim().toUpperCase() : null,
+        branch_id ? String(branch_id).trim() : null,
+        brand_id || null,
+        oem_program_name ? String(oem_program_name).trim() : null,
+        bay_zone_identifier ? String(bay_zone_identifier).trim() : null,
+        bay_type || null,
+        floor_location !== undefined ? floor_location : null,
+        hero_sku_count_required !== undefined ? Number(hero_sku_count_required) : null,
+        planogram_spec_notes !== undefined ? planogram_spec_notes : null,
+        requires_planogram_alignment !== undefined ? Boolean(requires_planogram_alignment) : null,
+        requires_mrp_price_tags !== undefined ? Boolean(requires_mrp_price_tags) : null,
+        requires_emi_rate_cards !== undefined ? Boolean(requires_emi_rate_cards) : null,
+        approved_emi_partners !== undefined ? approved_emi_partners : null,
+        requires_lighting_signage !== undefined ? Boolean(requires_lighting_signage) : null,
+        signage_spec !== undefined ? signage_spec : null,
+        Array.isArray(required_photo_angles) ? JSON.stringify(required_photo_angles) : null,
+        audit_cadence || null,
+        min_passing_score !== undefined ? Number(min_passing_score) : null,
+        is_active !== undefined ? Boolean(is_active) : null,
+        id
+      ]
+    );
+
+    const [updated]: any = await pool.query(
+      `SELECT ob.*, bm.code AS brand_code, bm.name AS brand_name, bm.tier AS brand_tier,
+              COALESCE(br.name, ob.branch_id) AS branch_name
+       FROM retail_oem_showroom_bays ob
+       INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
+       LEFT JOIN imago_org_db.branches br ON (ob.branch_id = br.code OR ob.branch_id = br.id)
+       WHERE ob.id = ?`,
+      [id]
+    );
+    res.json({ success: true, message: 'OEM showroom bay updated successfully.', data: updated[0] });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to update OEM showroom bay', error: error.message });
+  }
+};
+
+export const deleteOemBay = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await pool.query('UPDATE retail_oem_showroom_bays SET is_active = FALSE WHERE id = ?', [id]);
+    res.json({ success: true, message: 'OEM showroom bay deactivated.' });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to deactivate OEM showroom bay', error: error.message });
+  }
+};
+
 
