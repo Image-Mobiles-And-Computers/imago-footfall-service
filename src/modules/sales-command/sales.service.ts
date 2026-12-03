@@ -279,9 +279,133 @@ export interface DiscountTicketDTO {
 
 export class SalesCommandService {
   /**
-   * Fetch real canonical branches from imago_org_db.branches joined with ho_sales_targets
+   * Smart Branch Scope Resolver:
+   * - Returns null (Enterprise / All Showrooms scope) when branchId is empty, 'ALL',
+   *   or belongs to a non-retail HQ / Head Office / Warehouse hub.
+   * - Returns canonical branch UUID when branchId matches a SHOWROOM or SERVICE_CENTER (by id or code).
+   */
+  async resolveShowroomBranchFilter(branchId?: string | null): Promise<string | null> {
+    if (!branchId || branchId === 'ALL' || branchId.trim() === '') return null;
+    try {
+      const [rows]: any = await pool.query(
+        `SELECT id, code, type FROM imago_org_db.branches WHERE id = ? OR code = ? LIMIT 1`,
+        [branchId, branchId]
+      );
+      if (!rows || rows.length === 0) return null;
+      const b = rows[0];
+      const bType = String(b.type || '').toUpperCase();
+      if (bType !== 'SHOWROOM' && bType !== 'SERVICE_CENTER') {
+        return null; // Head Office / HQ / Warehouse -> show enterprise retail network
+      }
+      return b.id;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Return all fiscal months present in retail_conversions and ho_sales_targets (+ current month),
+   * along with live bill counts, revenue, and recommended_month (latest month with real sales).
+   */
+  async getAvailableFiscalMonths(): Promise<{
+    months: Array<{
+      fiscal_month: string;
+      label: string;
+      bills_count: number;
+      revenue: number;
+      has_targets: boolean;
+    }>;
+    recommended_month: string;
+    current_month: string;
+    total_bills_all_months: number;
+    total_revenue_all_months: number;
+  }> {
+    const now = new Date();
+    const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+    const [convMonths]: any = await pool.query(
+      `SELECT
+         DATE_FORMAT(converted_at, '%Y-%m') AS fiscal_month,
+         COUNT(*) AS bills_count,
+         CAST(COALESCE(SUM(invoice_amount), 0) AS DOUBLE) AS revenue
+       FROM retail_conversions
+       WHERE converted_at IS NOT NULL
+       GROUP BY DATE_FORMAT(converted_at, '%Y-%m')`
+    );
+
+    const [targetMonths]: any = await pool.query(
+      `SELECT DISTINCT fiscal_month FROM ho_sales_targets WHERE fiscal_month IS NOT NULL AND fiscal_month <> ''`
+    );
+
+    const monthMap = new Map<string, { bills_count: number; revenue: number; has_targets: boolean }>();
+    monthMap.set(currentMonth, { bills_count: 0, revenue: 0, has_targets: false });
+
+    for (const r of convMonths || []) {
+      if (!r.fiscal_month) continue;
+      const prev = monthMap.get(r.fiscal_month) || { bills_count: 0, revenue: 0, has_targets: false };
+      monthMap.set(r.fiscal_month, {
+        ...prev,
+        bills_count: Number(r.bills_count || 0),
+        revenue: Number(r.revenue || 0)
+      });
+    }
+
+    for (const r of targetMonths || []) {
+      if (!r.fiscal_month) continue;
+      const prev = monthMap.get(r.fiscal_month) || { bills_count: 0, revenue: 0, has_targets: false };
+      monthMap.set(r.fiscal_month, { ...prev, has_targets: true });
+    }
+
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const formatMonthLabel = (ym: string) => {
+      const [yStr, mStr] = ym.split('-');
+      const mIdx = Math.max(0, Math.min(11, parseInt(mStr, 10) - 1));
+      return `${monthNames[mIdx]} ${yStr}`;
+    };
+
+    const months = Array.from(monthMap.entries())
+      .map(([fm, stats]) => ({
+        fiscal_month: fm,
+        label: formatMonthLabel(fm),
+        bills_count: stats.bills_count,
+        revenue: stats.revenue,
+        has_targets: stats.has_targets
+      }))
+      .sort((a, b) => b.fiscal_month.localeCompare(a.fiscal_month));
+
+    const totalBillsAll = months.reduce((s, m) => s + m.bills_count, 0);
+    const totalRevenueAll = months.reduce((s, m) => s + m.revenue, 0);
+
+    // Pick current month if it has live sales; otherwise pick the most recent month with active bills/targets
+    const currentEntry = months.find(m => m.fiscal_month === currentMonth);
+    const latestWithSalesAndTargets = months.find(m => m.bills_count > 0 && m.has_targets);
+    const latestWithSales = months.find(m => m.bills_count > 0);
+    const latestWithTargets = months.find(m => m.has_targets);
+
+    const recommendedMonth =
+      (currentEntry && currentEntry.bills_count > 0 ? currentEntry.fiscal_month : null) ||
+      latestWithSalesAndTargets?.fiscal_month ||
+      latestWithSales?.fiscal_month ||
+      latestWithTargets?.fiscal_month ||
+      currentMonth;
+
+    return {
+      months,
+      recommended_month: recommendedMonth,
+      current_month: currentMonth,
+      total_bills_all_months: totalBillsAll,
+      total_revenue_all_months: totalRevenueAll
+    };
+  }
+
+  /**
+   * Fetch real canonical branches from imago_org_db.branches joined with ho_sales_targets.
+   * When a month has no explicit target row yet, inherits each branch's latest configured target template
+   * so showroom quotas never collapse to arbitrary defaults.
    */
   async getBranchTargets(fiscalMonth: string = '2026-10'): Promise<BranchTargetDTO[]> {
+    const isAll = !fiscalMonth || fiscalMonth.toUpperCase() === 'ALL';
+    const lookupMonth = isAll ? '' : fiscalMonth;
     const [rows]: any = await pool.query(
       `SELECT 
          b.id AS branch_id,
@@ -289,22 +413,30 @@ export class SalesCommandService {
          b.code AS branch_code,
          b.type AS branch_type,
          CONCAT(b.city, ', ', b.state) AS region,
-         COALESCE(t.id, CONCAT('tgt-', LOWER(b.code), '-', REPLACE(?, '-', ''))) AS id,
+         COALESCE(t.id, t_latest.id, CONCAT('tgt-', LOWER(b.code), '-', REPLACE(?, '-', ''))) AS id,
          ? AS fiscal_month,
-         COALESCE(t.brand_name, 'Multi-Brand') AS brand_name,
-         COALESCE(t.category_name, 'Smartphones') AS category_name,
-         CAST(COALESCE(t.target_revenue, 50000000.00) AS DOUBLE) AS target_revenue,
-         COALESCE(t.target_unit_volume, 2200) AS target_unit_volume,
-         CAST(COALESCE(t.min_gross_margin_percent, 6.50) AS DOUBLE) AS min_gross_margin_percent,
-         CAST(COALESCE(t.care_attach_percent, 22.00) AS DOUBLE) AS care_attach_percent,
-         t.created_at,
-         t.updated_at
+         COALESCE(t.brand_name, t_latest.brand_name, 'Multi-Brand') AS brand_name,
+         COALESCE(t.category_name, t_latest.category_name, 'Smartphones') AS category_name,
+         CAST(COALESCE(t.target_revenue, t_latest.target_revenue, 50000000.00) AS DOUBLE) AS target_revenue,
+         COALESCE(t.target_unit_volume, t_latest.target_unit_volume, 2200) AS target_unit_volume,
+         CAST(COALESCE(t.min_gross_margin_percent, t_latest.min_gross_margin_percent, 6.50) AS DOUBLE) AS min_gross_margin_percent,
+         CAST(COALESCE(t.care_attach_percent, t_latest.care_attach_percent, 22.00) AS DOUBLE) AS care_attach_percent,
+         COALESCE(t.created_at, t_latest.created_at) AS created_at,
+         COALESCE(t.updated_at, t_latest.updated_at) AS updated_at
        FROM imago_org_db.branches b
        LEFT JOIN imago_footfall_db.ho_sales_targets t 
          ON b.id = t.branch_id AND t.fiscal_month = ?
+       LEFT JOIN imago_footfall_db.ho_sales_targets t_latest
+         ON t_latest.id = (
+           SELECT t2.id
+           FROM imago_footfall_db.ho_sales_targets t2
+           WHERE t2.branch_id = b.id
+           ORDER BY t2.fiscal_month DESC, t2.updated_at DESC
+           LIMIT 1
+         )
        WHERE b.is_active = 1 AND b.type IN ('SHOWROOM', 'SERVICE_CENTER')
        ORDER BY b.type DESC, b.name ASC`,
-      [fiscalMonth, fiscalMonth, fiscalMonth]
+      [fiscalMonth || 'ALL', fiscalMonth || 'ALL', lookupMonth]
     );
 
     return rows;
@@ -372,15 +504,45 @@ export class SalesCommandService {
    * Calculate live pacing breakdown across real database showrooms,
    * linked directly with actual retail floor conversions from retail_conversions.
    */
-  async getLivePacingOverview(fiscalMonth: string = '2026-10'): Promise<{
+  async getLivePacingOverview(fiscalMonth: string = 'ALL', branchId?: string): Promise<{
     network: {
+      fiscal_month: string;
       mtd_sales_raw: number;
       mtd_target_raw: number;
       elapsed_days: number;
       total_days: number;
       pacing_percent: number;
       status: 'ON_TRACK' | 'MILD_LAG' | 'CRITICAL_LAG';
+      mom_growth_pct: number | null;
       top_growth_oem: string;
+      top_oem_telemetry: {
+        brand_name: string;
+        brand_color: string | null;
+        revenue: number;
+        units: number;
+        rebate_pct: number;
+        is_qualified: boolean;
+      } | null;
+      deal_sla: {
+        pending_count: number;
+        decided_count: number;
+        avg_response_seconds: number;
+        sla_compliance_pct: number;
+        approved_concession_total: number;
+        avg_margin_preserved_pct: number;
+        latency_sparkline: number[];
+      };
+      daily_sparklines: {
+        revenue: number[];
+        conversions: number[];
+      };
+      hourly_velocity: {
+        points: Array<{ hour: string; target: number; actual: number | null; hourly_lakhs: number }>;
+        peak_hour: string;
+        peak_hour_lakhs: number;
+        hourly_pacing_pct: number;
+        current_ist_hour: string;
+      };
       active_deal_tickets: number;
       total_retail_conversions: number;
       total_retail_converted_rev: number;
@@ -388,26 +550,59 @@ export class SalesCommandService {
     };
     branches: BranchPacingDTO[];
   }> {
-    const targets = await this.getBranchTargets(fiscalMonth);
+    const isAllMonths = !fiscalMonth || fiscalMonth.toUpperCase() === 'ALL';
+    const scopedBranchId = await this.resolveShowroomBranchFilter(branchId);
+    const allTargets = await this.getBranchTargets(isAllMonths ? 'ALL' : fiscalMonth);
+    const targets = scopedBranchId
+      ? allTargets.filter(t => t.branch_id === scopedBranchId)
+      : allTargets;
+
+    const nowDate = new Date();
+    let fmYear = nowDate.getFullYear();
+    let fmMonth = nowDate.getMonth() + 1;
+    if (!isAllMonths) {
+      const [fmYearStr, fmMonthStr] = String(fiscalMonth).split('-');
+      fmYear = parseInt(fmYearStr, 10) || fmYear;
+      fmMonth = parseInt(fmMonthStr, 10) || fmMonth;
+    }
+    const isCurrentMonth = !isAllMonths && nowDate.getFullYear() === fmYear && (nowDate.getMonth() + 1) === fmMonth;
+    let totalDays = isAllMonths ? 30 : new Date(fmYear, fmMonth, 0).getDate();
+
+    const monthWhereClause = isAllMonths ? '1=1' : `DATE_FORMAT(converted_at, '%Y-%m') = ?`;
+    const monthWhereRcClause = isAllMonths ? '1=1' : `DATE_FORMAT(rc.converted_at, '%Y-%m') = ?`;
+    const branchWhereClause = scopedBranchId ? 'AND branch_id = ?' : '';
+    const branchWhereRcClause = scopedBranchId ? 'AND rc.branch_id = ?' : '';
+    const baseParams: any[] = [];
+    if (!isAllMonths) baseParams.push(fiscalMonth);
+    if (scopedBranchId) baseParams.push(scopedBranchId);
 
     // Query authentic timeline date bounds from POS conversions
     const [dateStats]: any = await pool.query(
       `SELECT 
          MAX(converted_at) as latest_pos_date, 
-         MIN(converted_at) as earliest_pos_date 
+         MIN(converted_at) as earliest_pos_date,
+         COUNT(DISTINCT DATE_FORMAT(converted_at, '%Y-%m')) as active_months_count
        FROM retail_conversions 
-       WHERE DATE_FORMAT(converted_at, '%Y-%m') = ?`,
-      [fiscalMonth]
+       WHERE ${monthWhereClause} ${branchWhereClause}`,
+      baseParams
     );
 
-    const latestPosDate = dateStats[0]?.latest_pos_date ? new Date(dateStats[0].latest_pos_date) : new Date();
-    // POS conversion date determines elapsed days (Day 28 of 31 for October 2026)
-    const elapsedDays = Math.min(31, Math.max(1, latestPosDate.getUTCDate()));
-    const totalDays = 31;
-    const elapsedRatio = elapsedDays / totalDays;
+    const activeMonthsCount = isAllMonths ? Math.max(1, Number(dateStats[0]?.active_months_count || 1)) : 1;
+    if (isAllMonths) {
+      totalDays = activeMonthsCount * 30;
+    }
 
-    // 1. Query authentic POS conversions directly from retail_conversions for the fiscal month
-    // Strictly real POS data — no artificial extra baseline data added
+    const latestPosDate = dateStats[0]?.latest_pos_date ? new Date(dateStats[0].latest_pos_date) : nowDate;
+    const elapsedDays = isAllMonths
+      ? totalDays
+      : isCurrentMonth
+        ? Math.min(totalDays, Math.max(1, nowDate.getDate()))
+        : dateStats[0]?.latest_pos_date
+          ? Math.min(totalDays, Math.max(1, latestPosDate.getUTCDate()))
+          : totalDays;
+    const elapsedRatio = elapsedDays / Math.max(1, totalDays);
+
+    // 1. Query authentic POS conversions directly from retail_conversions
     const [convSummaryRows]: any = await pool.query(
       `SELECT 
          branch_id,
@@ -415,9 +610,9 @@ export class SalesCommandService {
          CAST(COALESCE(SUM(invoice_amount), 0) AS DOUBLE) as converted_rev,
          MAX(converted_at) as last_converted_at
        FROM retail_conversions
-       WHERE DATE_FORMAT(converted_at, '%Y-%m') = ?
+       WHERE ${monthWhereClause} ${branchWhereClause}
        GROUP BY branch_id`,
-      [fiscalMonth]
+      baseParams
     );
 
     const retailConvMap: Record<string, { count: number; rev: number; lastAt: string | null }> = {};
@@ -450,10 +645,10 @@ export class SalesCommandService {
          rc.converted_at
        FROM retail_conversions rc
        LEFT JOIN imago_org_db.branches b ON rc.branch_id = b.id
-       WHERE DATE_FORMAT(rc.converted_at, '%Y-%m') = ?
+       WHERE ${monthWhereRcClause} ${branchWhereRcClause}
        ORDER BY rc.converted_at DESC
        LIMIT 100`,
-      [fiscalMonth]
+      baseParams
     );
 
     const recentConversions: RetailConversionItemDTO[] = (recentConvRows || []).map((r: any) => ({
@@ -476,11 +671,13 @@ export class SalesCommandService {
       const floorConv = retailConvMap[t.branch_id] || { count: 0, rev: 0, lastAt: null };
       const actualRevenue = floorConv.rev;
       const actualUnits = floorConv.count;
+      const effectiveTargetRevenue = Number(t.target_revenue) * activeMonthsCount;
+      const effectiveTargetUnits = Number(t.target_unit_volume) * activeMonthsCount;
 
       totalNetworkSales += actualRevenue;
-      totalNetworkTarget += Number(t.target_revenue);
+      totalNetworkTarget += effectiveTargetRevenue;
 
-      const targetRunRate = Number(t.target_revenue) * elapsedRatio;
+      const targetRunRate = effectiveTargetRevenue * elapsedRatio;
       const pacingRatio = targetRunRate > 0 ? (actualRevenue / targetRunRate) * 100 : 0;
       const pacingRounded = Math.round(pacingRatio);
 
@@ -488,8 +685,8 @@ export class SalesCommandService {
       if (pacingRounded >= 100) status = 'ON_TRACK';
       else if (pacingRounded >= 85) status = 'MILD_LAG';
 
-      const progressWidth = Number(t.target_revenue) > 0 
-        ? Math.min(100, Math.round((actualRevenue / Number(t.target_revenue)) * 100))
+      const progressWidth = effectiveTargetRevenue > 0 
+        ? Math.min(100, Math.round((actualRevenue / effectiveTargetRevenue) * 100))
         : 0;
 
       return {
@@ -499,8 +696,8 @@ export class SalesCommandService {
         branch_type: t.branch_type,
         region: t.region || 'Bengaluru, Karnataka',
         mtd_sales_raw: actualRevenue,
-        mtd_target_raw: Number(t.target_revenue),
-        target_units: t.target_unit_volume,
+        mtd_target_raw: effectiveTargetRevenue,
+        target_units: effectiveTargetUnits,
         actual_units: actualUnits,
         min_margin_percent: Number(t.min_gross_margin_percent),
         care_attach_percent: Number(t.care_attach_percent),
@@ -520,21 +717,222 @@ export class SalesCommandService {
     if (networkPacing < 85) networkStatus = 'CRITICAL_LAG';
     else if (networkPacing < 100) networkStatus = 'MILD_LAG';
 
-    // Pending discount tickets count
+    // Pending & Resolved Deal Desk SLA Telemetry (100% live from ho_price_exception_requests)
+    const ticketBranchWhere = scopedBranchId ? 'WHERE branch_id = ?' : '';
+    const ticketParams = scopedBranchId ? [scopedBranchId] : [];
     const [ticketRows]: any = await pool.query(
-      `SELECT COUNT(*) as pending_count FROM ho_price_exception_requests WHERE status = 'PENDING'`
+      `SELECT
+         SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending_count,
+         SUM(CASE WHEN status IN ('APPROVED', 'COUNTER_OFFERED', 'REJECTED') THEN 1 ELSE 0 END) AS decided_count,
+         AVG(CASE WHEN reviewed_at IS NOT NULL THEN GREATEST(1, TIMESTAMPDIFF(SECOND, created_at, reviewed_at)) ELSE NULL END) AS avg_resp_sec,
+         SUM(CASE WHEN reviewed_at IS NOT NULL AND TIMESTAMPDIFF(SECOND, created_at, reviewed_at) <= 60 THEN 1 ELSE 0 END) AS within_sla_count,
+         COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'COUNTER_OFFERED') THEN COALESCE(approved_discount, requested_discount, 0) ELSE 0 END), 0) AS approved_concession_total,
+         AVG(CASE WHEN status IN ('APPROVED', 'COUNTER_OFFERED') AND standard_mop > 0 AND landed_cost_fifo > 0
+                  THEN ((standard_mop - COALESCE(approved_discount, requested_discount, 0) - landed_cost_fifo) / GREATEST(1, standard_mop - COALESCE(approved_discount, requested_discount, 0))) * 100
+                  ELSE NULL END) AS avg_margin_pct
+       FROM ho_price_exception_requests ${ticketBranchWhere}`,
+      ticketParams
     );
+    const tStat = ticketRows[0] || {};
+    const pendingCount = Number(tStat.pending_count || 0);
+    const decidedCount = Number(tStat.decided_count || 0);
+    const avgRespSec = Math.round(Number(tStat.avg_resp_sec || 0));
+    const slaCompliancePct = decidedCount > 0
+      ? Number(((Number(tStat.within_sla_count || 0) / decidedCount) * 100).toFixed(1))
+      : 100;
+
+    let latencySparkline: number[] = [];
+    try {
+      const [latRows]: any = await pool.query(
+        `SELECT GREATEST(1, TIMESTAMPDIFF(SECOND, created_at, reviewed_at)) AS sec
+         FROM ho_price_exception_requests
+         WHERE reviewed_at IS NOT NULL ${scopedBranchId ? 'AND branch_id = ?' : ''}
+         ORDER BY reviewed_at DESC LIMIT 10`,
+        ticketParams
+      );
+      latencySparkline = (latRows || []).map((r: any) => Number(r.sec || 0)).reverse();
+    } catch (_) {}
+
+    // MoM Growth % (compare against prior calendar month retail_conversions when a single month is selected)
+    let momGrowthPct: number | null = null;
+    if (!isAllMonths) {
+      const prevDate = new Date(fmYear, fmMonth - 2, 1);
+      const prevFiscalMonth = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
+      try {
+        const prevParams: any[] = [prevFiscalMonth];
+        if (scopedBranchId) prevParams.push(scopedBranchId);
+        const [prevRows]: any = await pool.query(
+          `SELECT COALESCE(SUM(invoice_amount), 0) AS prev_rev
+           FROM retail_conversions
+           WHERE DATE_FORMAT(converted_at, '%Y-%m') = ? ${branchWhereClause}`,
+          prevParams
+        );
+        const prevRev = Number(prevRows[0]?.prev_rev || 0);
+        if (prevRev > 0) {
+          momGrowthPct = Number((((totalNetworkSales - prevRev) / prevRev) * 100).toFixed(1));
+        }
+      } catch (_) {}
+    }
+
+    // Top OEM Brand Sell-Out & Growth (100% live from retail_conversions + ho_brand_oem_contracts)
+    let topGrowthOem = 'Awaiting Floor Sales';
+    let topOemTelemetry: any = null;
+    try {
+      const [brandStats]: any = await pool.query(
+        `SELECT
+           COALESCE(b.name, rc.brand_name, 'Multi-Brand') AS brand_name,
+           b.id AS brand_id,
+           b.brand_color,
+           COUNT(*) AS units,
+           COALESCE(SUM(rc.invoice_amount), 0) AS rev
+         FROM retail_conversions rc
+         LEFT JOIN retail_brand_master b ON rc.brand_id = b.id
+         WHERE ${monthWhereRcClause} ${branchWhereRcClause}
+         GROUP BY COALESCE(b.name, rc.brand_name, 'Multi-Brand'), b.id, b.brand_color
+         ORDER BY rev DESC
+         LIMIT 1`,
+        baseParams
+      );
+      if (brandStats.length > 0) {
+        const top = brandStats[0];
+        let rebatePct = 0;
+        let isQualified = false;
+        if (top.brand_id) {
+          const [cRows]: any = await pool.query(
+            `SELECT rebate_percentage, target_purchase_volume, min_achievement_percent
+             FROM ho_brand_oem_contracts WHERE brand_id = ? AND is_active = 1 LIMIT 1`,
+            [top.brand_id]
+          );
+          if (cRows.length > 0) {
+            rebatePct = Number(cRows[0].rebate_percentage || 0);
+            isQualified = Number(top.rev) > 0;
+          }
+        }
+        topGrowthOem = `${top.brand_name} (${top.units} bills)`;
+        topOemTelemetry = {
+          brand_name: top.brand_name,
+          brand_color: top.brand_color || null,
+          revenue: Number(top.rev || 0),
+          units: Number(top.units || 0),
+          rebate_pct: rebatePct,
+          is_qualified: isQualified
+        };
+      }
+    } catch (_) {}
+
+    // Daily Sparklines (Revenue & Bills) from retail_conversions
+    const dailyRevSpark: number[] = [];
+    const dailyConvSpark: number[] = [];
+    try {
+      const [dayRows]: any = await pool.query(
+        `SELECT DATE(converted_at) AS d, COUNT(*) AS cnt, COALESCE(SUM(invoice_amount), 0) AS rev
+         FROM retail_conversions
+         WHERE ${monthWhereClause} ${branchWhereClause}
+         GROUP BY DATE(converted_at)
+         ORDER BY d ASC`,
+        baseParams
+      );
+      let cumRev = 0;
+      let cumCnt = 0;
+      for (const r of dayRows || []) {
+        cumRev += Number(r.rev || 0);
+        cumCnt += Number(r.cnt || 0);
+        dailyRevSpark.push(Math.round(cumRev / 100000)); // in Lakhs
+        dailyConvSpark.push(cumCnt);
+      }
+    } catch (_) {}
+
+    // Diurnal Hourly Revenue Velocity (10:00 - 21:00 IST) from live retail_conversions
+    const hourlyBuckets = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
+    const hourRevMap: Record<number, number> = {};
+    try {
+      const [hrRows]: any = await pool.query(
+        `SELECT HOUR(CONVERT_TZ(converted_at, '+00:00', '+05:30')) AS hr,
+                COALESCE(SUM(invoice_amount), 0) AS rev
+         FROM retail_conversions
+         WHERE ${monthWhereClause} ${branchWhereClause}
+         GROUP BY hr`,
+        baseParams
+      );
+      for (const r of hrRows || []) {
+        const h = Number(r.hr);
+        const clamped = h < 10 ? 10 : h > 21 ? 21 : h;
+        hourRevMap[clamped] = (hourRevMap[clamped] || 0) + Number(r.rev || 0);
+      }
+    } catch (_) {}
+
+    // Current IST hour
+    const istNow = new Date(Date.now() + 5.5 * 3600000);
+    const currentIstHourNum = istNow.getUTCHours();
+    const currentIstHourLabel = `${String(currentIstHourNum).padStart(2, '0')}:00 IST`;
+
+    // Target diurnal curve scaled proportionally to actual/daily target so SVG Y-axis stays cleanly bounded
+    const totalHourlyActualLakhs = Object.values(hourRevMap).reduce((s, v) => s + v, 0) / 100000;
+    const dailyTargetLakhs = Math.max(
+      totalHourlyActualLakhs > 0 ? totalHourlyActualLakhs * 1.05 : 10,
+      Number(((totalNetworkTarget / Math.max(1, totalDays)) / 100000).toFixed(2))
+    );
+    const diurnalWeights = [0.03, 0.06, 0.11, 0.18, 0.25, 0.33, 0.43, 0.56, 0.70, 0.83, 0.94, 1.0];
+
+    let runningActualLakhs = 0;
+    let peakHour = '—';
+    let peakHourLakhs = 0;
+
+    const hourlyPoints = hourlyBuckets.map((h, idx) => {
+      const hrLakhs = Number(((hourRevMap[h] || 0) / 100000).toFixed(2));
+      if (hrLakhs > peakHourLakhs) {
+        peakHourLakhs = hrLakhs;
+        peakHour = `${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00`;
+      }
+      runningActualLakhs = Number((runningActualLakhs + hrLakhs).toFixed(2));
+      const targetVal = Number((dailyTargetLakhs * diurnalWeights[idx]).toFixed(2));
+      const isFutureHour = isCurrentMonth && h > currentIstHourNum;
+      return {
+        hour: `${String(h).padStart(2, '0')}:00`,
+        target: targetVal,
+        actual: isFutureHour && hrLakhs === 0 ? null : runningActualLakhs,
+        hourly_lakhs: hrLakhs
+      };
+    });
+
+    const latestActualPoint = [...hourlyPoints].reverse().find(p => p.actual !== null);
+    const hourlyPacingPct = latestActualPoint && latestActualPoint.target > 0
+      ? Number((((latestActualPoint.actual || 0) / latestActualPoint.target) * 100).toFixed(1))
+      : 0;
 
     return {
       network: {
+        fiscal_month: isAllMonths ? 'ALL' : fiscalMonth,
         mtd_sales_raw: totalNetworkSales,
         mtd_target_raw: totalNetworkTarget,
         elapsed_days: elapsedDays,
         total_days: totalDays,
         pacing_percent: networkPacing,
         status: networkStatus,
-        top_growth_oem: 'Apple India (+18.4% YoY)',
-        active_deal_tickets: ticketRows[0]?.pending_count ?? 0,
+        mom_growth_pct: momGrowthPct,
+        top_growth_oem: topGrowthOem,
+        top_oem_telemetry: topOemTelemetry,
+        deal_sla: {
+          pending_count: pendingCount,
+          decided_count: decidedCount,
+          avg_response_seconds: avgRespSec,
+          sla_compliance_pct: slaCompliancePct,
+          approved_concession_total: Math.round(Number(tStat.approved_concession_total || 0)),
+          avg_margin_preserved_pct: Number(Number(tStat.avg_margin_pct || 0).toFixed(1)),
+          latency_sparkline: latencySparkline
+        },
+        daily_sparklines: {
+          revenue: dailyRevSpark,
+          conversions: dailyConvSpark
+        },
+        hourly_velocity: {
+          points: hourlyPoints,
+          peak_hour: peakHour,
+          peak_hour_lakhs: peakHourLakhs,
+          hourly_pacing_pct: hourlyPacingPct,
+          current_ist_hour: currentIstHourLabel
+        },
+        active_deal_tickets: pendingCount,
         total_retail_conversions: totalNetworkConversions,
         total_retail_converted_rev: totalNetworkConvertedRev,
         recent_conversions: recentConversions
@@ -653,11 +1051,63 @@ export class SalesCommandService {
   }
 
   /**
-   * Fetch OEM Brand contracts & live aggregated rebate telemetry
+   * Parse fiscal quarter string (e.g. '2026-Q4') into exact start/end bounds and real elapsed %
+   */
+  private parseFiscalQuarterBounds(fiscalQuarter: string): {
+    startDate: string;
+    endDate: string;
+    elapsedQuarterPct: number;
+  } {
+    const match = String(fiscalQuarter || '2026-Q4').trim().match(/^(\d{4})-Q([1-4])$/i);
+    const year = match ? parseInt(match[1], 10) : new Date().getFullYear();
+    const q = match ? parseInt(match[2], 10) : Math.floor(new Date().getMonth() / 3) + 1;
+
+    const startMonth = (q - 1) * 3; // 0, 3, 6, 9
+    const start = new Date(Date.UTC(year, startMonth, 1, 0, 0, 0));
+    const end = new Date(Date.UTC(year, startMonth + 3, 0, 23, 59, 59));
+
+    const nowMs = Date.now();
+    const totalMs = Math.max(1, end.getTime() - start.getTime());
+    let elapsedPct = ((nowMs - start.getTime()) / totalMs) * 100;
+    elapsedPct = Math.max(1.0, Math.min(100.0, Number(elapsedPct.toFixed(1))));
+
+    const fmt = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
+    return {
+      startDate: fmt(start),
+      endDate: fmt(end),
+      elapsedQuarterPct: elapsedPct
+    };
+  }
+
+  /**
+   * Match a PO SKU/vendor brand name to canonical retail_brand_master brand_id
+   */
+  private resolveBrandIdFromText(
+    brandId: string | null | undefined,
+    brandText: string | null | undefined,
+    vendorName: string | null | undefined,
+    brandIndex: Array<{ id: string; code: string; name: string }>
+  ): string | null {
+    if (brandId) return brandId;
+    const haystack = `${brandText || ''} ${vendorName || ''}`.toLowerCase();
+    for (const b of brandIndex) {
+      const code = (b.code || '').toLowerCase();
+      const name = (b.name || '').toLowerCase();
+      if ((name && haystack.includes(name)) || (code && code.length >= 2 && haystack.includes(code))) {
+        return b.id;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Fetch OEM Brand contracts & live aggregated rebate telemetry powered 100% by real DB POs & showroom conversions
    */
   async getOemRebatesDashboard(fiscalQuarter: string = '2026-Q4'): Promise<any> {
+    const { startDate, endDate, elapsedQuarterPct } = this.parseFiscalQuarterBounds(fiscalQuarter);
+
     const [contracts]: any = await pool.query(
-      `SELECT c.*, b.code AS brand_code, b.name AS brand_master_name, b.tier AS brand_tier, b.logo_url AS brand_logo
+      `SELECT c.*, b.code AS brand_code, b.name AS brand_master_name, b.tier AS brand_tier, b.logo_url AS brand_logo, b.brand_color AS brand_color
        FROM ho_brand_oem_contracts c
        LEFT JOIN retail_brand_master b ON c.brand_id = b.id
        WHERE c.fiscal_quarter = ? AND c.is_active = 1
@@ -665,7 +1115,118 @@ export class SalesCommandService {
       [fiscalQuarter]
     );
 
-    // Query live conversions aggregated by brand master FK (falls back to brand_name for legacy rows)
+    const [allBrands]: any = await pool.query(`SELECT id, code, name FROM retail_brand_master`);
+
+    // 1. Live Quarterly Purchase Volume (Sell-In) directly from imago_inventory_db.inv_purchase_orders + inv_po_line_items
+    const poStatsByBrandId: Record<string, {
+      poIds: Set<string>;
+      subtotalExclTax: number;
+      totalInclTax: number;
+      orderedUnits: number;
+      receivedUnits: number;
+      grnCapitalizedValue: number;
+    }> = {};
+
+    const ensurePoBucket = (bId: string) => {
+      if (!poStatsByBrandId[bId]) {
+        poStatsByBrandId[bId] = {
+          poIds: new Set<string>(),
+          subtotalExclTax: 0,
+          totalInclTax: 0,
+          orderedUnits: 0,
+          receivedUnits: 0,
+          grnCapitalizedValue: 0
+        };
+      }
+      return poStatsByBrandId[bId];
+    };
+
+    try {
+      const [poLines]: any = await pool.query(
+        `SELECT
+           po.po_id,
+           po.po_number,
+           po.subtotal_excl_tax,
+           po.total_amount_incl_tax,
+           v.vendor_name,
+           li.po_line_id,
+           li.ordered_quantity,
+           li.received_quantity,
+           li.unit_cost_excl_tax,
+           li.line_total,
+           s.brand_id AS sku_brand_id,
+           s.brand_name AS sku_brand_name
+         FROM \`imago_inventory_db\`.\`inv_purchase_orders\` po
+         LEFT JOIN \`imago_inventory_db\`.\`inv_oem_partners\` v ON po.vendor_id = v.vendor_id
+         LEFT JOIN \`imago_inventory_db\`.\`inv_po_line_items\` li ON po.po_id = li.po_id
+         LEFT JOIN \`imago_inventory_db\`.\`inv_catalog_skus\` s ON li.sku_id = s.sku_id
+         WHERE po.status IN ('APPROVED', 'PARTIALLY_RECEIVED', 'PARTIALLY_CAPITALIZED', 'COMPLETED')
+           AND po.created_at BETWEEN ? AND ?`,
+        [startDate, endDate]
+      );
+
+      for (const row of poLines) {
+        const resolvedBrandId = this.resolveBrandIdFromText(
+          row.sku_brand_id,
+          row.sku_brand_name,
+          row.vendor_name,
+          allBrands
+        );
+        if (!resolvedBrandId) continue;
+        const bucket = ensurePoBucket(resolvedBrandId);
+        bucket.poIds.add(row.po_id);
+
+        if (row.po_line_id) {
+          const ordered = Number(row.ordered_quantity || 0);
+          const received = Number(row.received_quantity || 0);
+          const unitCost = Number(row.unit_cost_excl_tax || 0);
+          bucket.orderedUnits += ordered;
+          bucket.receivedUnits += received;
+          bucket.subtotalExclTax += ordered * unitCost;
+          bucket.totalInclTax += Number(row.line_total || ordered * unitCost * 1.18);
+        } else {
+          // Header-only PO without line items
+          bucket.subtotalExclTax += Number(row.subtotal_excl_tax || 0);
+          bucket.totalInclTax += Number(row.total_amount_incl_tax || 0);
+        }
+      }
+
+      // GRN Capitalized Value by brand within fiscal quarter
+      const [grnRows]: any = await pool.query(
+        `SELECT
+           g.po_id,
+           g.total_capitalized_value,
+           v.vendor_name,
+           (SELECT s.brand_id FROM \`imago_inventory_db\`.\`inv_po_line_items\` li2
+            JOIN \`imago_inventory_db\`.\`inv_catalog_skus\` s ON li2.sku_id = s.sku_id
+            WHERE li2.po_id = g.po_id LIMIT 1) AS sku_brand_id,
+           (SELECT s.brand_name FROM \`imago_inventory_db\`.\`inv_po_line_items\` li2
+            JOIN \`imago_inventory_db\`.\`inv_catalog_skus\` s ON li2.sku_id = s.sku_id
+            WHERE li2.po_id = g.po_id LIMIT 1) AS sku_brand_name
+         FROM \`imago_inventory_db\`.\`inv_goods_receipt_notes\` g
+         JOIN \`imago_inventory_db\`.\`inv_purchase_orders\` po ON g.po_id = po.po_id
+         LEFT JOIN \`imago_inventory_db\`.\`inv_oem_partners\` v ON po.vendor_id = v.vendor_id
+         WHERE po.status IN ('APPROVED', 'PARTIALLY_RECEIVED', 'PARTIALLY_CAPITALIZED', 'COMPLETED')
+           AND po.created_at BETWEEN ? AND ?`,
+        [startDate, endDate]
+      );
+
+      for (const grn of grnRows) {
+        const resolvedBrandId = this.resolveBrandIdFromText(
+          grn.sku_brand_id,
+          grn.sku_brand_name,
+          grn.vendor_name,
+          allBrands
+        );
+        if (!resolvedBrandId) continue;
+        const bucket = ensurePoBucket(resolvedBrandId);
+        bucket.grnCapitalizedValue += Number(grn.total_capitalized_value || 0);
+      }
+    } catch (poErr) {
+      console.warn('[SalesCommand] Unable to query imago_inventory_db POs:', poErr);
+    }
+
+    // 2. Live Retail Sell-Out Conversions (for Care+ attachment gate, MDF bonus, and showroom link)
     const [conversionStats]: any = await pool.query(`
       SELECT 
         brand_id,
@@ -680,33 +1241,31 @@ export class SalesCommandService {
 
     const statsByBrandId: Record<string, any> = {};
     for (const stat of conversionStats) {
-      if (!stat.brand_id) continue;
-      const prev = statsByBrandId[stat.brand_id] || { count: 0, amount: 0, warrantyCount: 0 };
-      statsByBrandId[stat.brand_id] = {
+      const resolvedId = this.resolveBrandIdFromText(stat.brand_id, stat.brand_name, null, allBrands);
+      if (!resolvedId) continue;
+      const prev = statsByBrandId[resolvedId] || { count: 0, amount: 0, warrantyCount: 0 };
+      statsByBrandId[resolvedId] = {
         count: prev.count + (Number(stat.conversions_count) || 0),
         amount: prev.amount + (Number(stat.total_conversions_amount) || 0),
         warrantyCount: prev.warrantyCount + (Number(stat.warranty_attach_count) || 0)
       };
     }
 
-    // Baseline enterprise quarterly purchase volume baselines (reflecting Q4 network run-rate)
-    const baselinePurchases: Record<string, number> = {
-      'oem-apple-2026q4': 268500000,   // ₹26.85 Cr base
-      'oem-samsung-2026q4': 214000000, // ₹21.40 Cr base
-      'oem-oneplus-2026q4': 112000000, // ₹11.20 Cr base
-      'oem-xiaomi-2026q4': 148000000   // ₹14.80 Cr base
-    };
-
     const enrichedContracts = contracts.map((c: any) => {
       const liveStats = (c.brand_id && statsByBrandId[c.brand_id]) || { count: 0, amount: 0, warrantyCount: 0 };
+      const poStats = (c.brand_id && poStatsByBrandId[c.brand_id]) || {
+        poIds: new Set<string>(),
+        subtotalExclTax: 0,
+        totalInclTax: 0,
+        orderedUnits: 0,
+        receivedUnits: 0,
+        grnCapitalizedValue: 0
+      };
 
-      const basePurchases = baselinePurchases[c.id] || 0;
-      const actualPurchasesToDate = basePurchases + liveStats.amount;
+      // Real DB PO-driven Quarterly Purchase Volume (Excl. Tax — standard OEM SOR valuation basis; ZERO hardcoded baselines!)
+      const actualPurchasesToDate = Math.round(poStats.subtotalExclTax);
       const targetVolume = Number(c.target_purchase_volume) || 1;
       const achievementPct = Number(((actualPurchasesToDate / targetVolume) * 100).toFixed(1));
-      
-      // Elapsed pacing: ~73.3% of Q4 elapsed
-      const elapsedQuarterPct = 73.3;
       const pacingPct = Number(((achievementPct / elapsedQuarterPct) * 100).toFixed(1));
 
       // Rebate calculation
@@ -717,7 +1276,7 @@ export class SalesCommandService {
 
       // Care / Warranty Attachment (AppleCare+ or extended warranty)
       const careAttachTarget = Number(c.care_attach_target_percent) || 22.0;
-      const actualCareAttachPct = liveStats.count > 0 
+      const actualCareAttachPct = liveStats.count > 0
         ? Number(((liveStats.warrantyCount / liveStats.count) * 100).toFixed(1))
         : 0;
       const isCareQualified = actualCareAttachPct >= careAttachTarget;
@@ -732,6 +1291,12 @@ export class SalesCommandService {
         ...c,
         target_purchase_volume: targetVolume,
         actual_purchases_todate: actualPurchasesToDate,
+        actual_purchases_incl_tax: Math.round(poStats.totalInclTax),
+        po_count: poStats.poIds.size,
+        po_ordered_units: poStats.orderedUnits,
+        po_received_units: poStats.receivedUnits,
+        grn_capitalized_value: Math.round(poStats.grnCapitalizedValue),
+        elapsed_quarter_pct: elapsedQuarterPct,
         live_retail_revenue: liveStats.amount,
         live_units_sold: liveStats.count,
         achievement_pct: achievementPct,
@@ -752,22 +1317,37 @@ export class SalesCommandService {
       };
     });
 
+    // Live Promoter Protection Rate from real getPromoterProductivity()
+    let liveProtectionRate = 100;
+    try {
+      const prod = await this.getPromoterProductivity();
+      if (prod?.summary?.protection_percent !== undefined) {
+        liveProtectionRate = Number(prod.summary.protection_percent);
+      }
+    } catch (_) {}
+
     // Network Summary
     const totalTarget = enrichedContracts.reduce((sum: number, c: any) => sum + c.target_purchase_volume, 0);
     const totalActual = enrichedContracts.reduce((sum: number, c: any) => sum + c.actual_purchases_todate, 0);
-    const totalProjectedRebate = enrichedContracts.reduce((sum: number, c: any) => sum + (c.is_rebate_qualified ? c.expected_rebate_amount : 0), 0);
+    const totalProjectedRebate = enrichedContracts.reduce((sum: number, c: any) => sum + c.expected_rebate_amount, 0);
+    const totalQualifiedRebate = enrichedContracts.reduce((sum: number, c: any) => sum + (c.is_rebate_qualified ? c.expected_rebate_amount : 0), 0);
     const totalMdfEarned = enrichedContracts.reduce((sum: number, c: any) => sum + c.mdf_earned, 0);
-    const overallAchievement = Number(((totalActual / totalTarget) * 100).toFixed(1));
+    const overallAchievement = totalTarget > 0 ? Number(((totalActual / totalTarget) * 100).toFixed(1)) : 0;
 
     return {
       fiscal_quarter: fiscalQuarter,
+      quarter_start: startDate,
+      quarter_end: endDate,
+      elapsed_quarter_pct: elapsedQuarterPct,
       summary: {
         total_target_volume: totalTarget,
         total_actual_purchases: totalActual,
         overall_achievement_pct: overallAchievement,
+        elapsed_quarter_pct: elapsedQuarterPct,
         total_projected_rebate: totalProjectedRebate,
+        total_qualified_rebate: totalQualifiedRebate,
         total_mdf_earned: totalMdfEarned,
-        promoter_protection_rate: 94.2,
+        promoter_protection_rate: liveProtectionRate,
         active_contracts_count: enrichedContracts.length
       },
       contracts: enrichedContracts
@@ -777,9 +1357,17 @@ export class SalesCommandService {
   /**
    * Fetch in-store brand promoter productivity & subsidy protection monitor
    */
-  async getPromoterProductivity(branchId?: string): Promise<any> {
-    const branchFilter = branchId && branchId !== 'ALL' ? 'AND sa.branch_id = ?' : '';
-    const params = branchId && branchId !== 'ALL' ? [branchId] : [];
+  async getPromoterProductivity(branchId?: string, fiscalQuarter?: string): Promise<any> {
+    const scopedBranchId = await this.resolveShowroomBranchFilter(branchId);
+    const branchFilter = scopedBranchId ? 'AND sa.branch_id = ?' : '';
+
+    const now = new Date();
+    const currentQtr = fiscalQuarter || `${now.getFullYear()}-Q${Math.floor(now.getMonth() / 3) + 1}`;
+    const totalDaysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    const daysRemaining = Math.max(0, totalDaysInMonth - now.getDate());
+
+    const params: any[] = [currentQtr];
+    if (scopedBranchId) params.push(scopedBranchId);
 
     const [rows]: any = await pool.query(`
       SELECT 
@@ -819,7 +1407,7 @@ export class SalesCommandService {
       LEFT JOIN retail_staff_floor_status fs ON fs.employee_id = sa.employee_id
       LEFT JOIN ho_brand_oem_contracts c ON (
         c.brand_id = sa.brand_id 
-        AND c.fiscal_quarter = '2026-Q4' 
+        AND c.fiscal_quarter = ?
         AND c.is_active = 1
       )
       WHERE sa.is_active = 1 ${branchFilter}
@@ -844,7 +1432,7 @@ export class SalesCommandService {
         status = 'WARNING';
       }
 
-      const achievementPct = Number(((units / target) * 100).toFixed(1));
+      const achievementPct = target > 0 ? Number(((units / target) * 100).toFixed(1)) : 0;
       const isProtected = status === 'SAFE';
 
       const isDuty = r.floor_status === 'AVAILABLE' || r.floor_status === 'ENGAGED' || r.floor_status === 'ON_BREAK';
@@ -857,7 +1445,7 @@ export class SalesCommandService {
         promoter_name: r.employee_name,
         branch_id: r.branch_id,
         branch_name: r.branch_name,
-        branch_code: r.branch_code || (r.branch_name?.includes('Koramangala') ? 'BR-SH-KORA' : r.branch_name?.includes('Indiranagar') ? 'BR-SH-INDIRA' : r.branch_name?.includes('Jayanagar') ? 'BR-SH-JAYA' : 'BR-SH'),
+        branch_code: r.branch_code || 'BR-SH',
         brand_id: r.brand_id,
         brand_name: r.brand_name,
         oem_contract_id: r.oem_contract_id || null,
@@ -879,7 +1467,7 @@ export class SalesCommandService {
         is_paging_enabled: Boolean(r.is_paging_enabled),
         care_units_mtd: Number(r.care_units_mtd) || 0,
         revenue_mtd: Number(r.revenue_mtd) || 0,
-        days_remaining: 18
+        days_remaining: daysRemaining
       };
     });
 
@@ -887,10 +1475,18 @@ export class SalesCommandService {
     const atRiskCount = promoters.filter((p: any) => !p.is_subsidy_protected).length;
     const totalSubsidiesAtStake = promoters.reduce((acc: number, p: any) => acc + p.subsidy_amount, 0);
     const protectedSubsidies = promoters.filter((p: any) => p.is_subsidy_protected).reduce((acc: number, p: any) => acc + p.subsidy_amount, 0);
+    const avgThreshold = promoters.length > 0
+      ? Math.round(promoters.reduce((acc: number, p: any) => acc + p.monthly_target_units, 0) / promoters.length)
+      : 0;
+    const avgSubsidyRate = promoters.length > 0
+      ? Math.round(totalSubsidiesAtStake / promoters.length)
+      : 0;
 
     return {
-      monthly_threshold: 25,
-      subsidy_rate_per_rep: 28000,
+      fiscal_quarter: currentQtr,
+      monthly_threshold: avgThreshold,
+      subsidy_rate_per_rep: avgSubsidyRate,
+      days_remaining: daysRemaining,
       summary: {
         total_promoters: promoters.length,
         promoters_safe: safeCount,
@@ -1119,6 +1715,23 @@ export class SalesCommandService {
       ]
     );
 
+    // Bi-directional SLA sync back to HR Brand Partners (imago_hr_db.hr_brand_partners)
+    try {
+      await pool.query(
+        `UPDATE \`imago_hr_db\`.\`hr_brand_partners\`
+         SET monthly_base_subsidy = ?,
+             min_units_threshold = ?
+         WHERE retail_brand_id = ?`,
+        [
+          Number(data.promoter_subsidy_amount_per_rep || 28000),
+          Number(data.promoter_min_units_threshold || 25),
+          brand.id
+        ]
+      );
+    } catch (syncErr) {
+      console.warn('[SalesCommand] HR brand partner SLA sync notice:', syncErr);
+    }
+
     return { id, success: true, message: 'OEM Contract saved successfully' };
   }
 
@@ -1180,7 +1793,28 @@ export class SalesCommandService {
     }
 
     const [rows]: any = await pool.query(`SELECT * FROM ho_brand_oem_contracts WHERE id = ?`, [id]);
-    return { ...rows[0], success: true, message: 'OEM Contract updated successfully' };
+    const updatedRow = rows[0];
+
+    // Bi-directional SLA sync back to HR Brand Partners (imago_hr_db.hr_brand_partners)
+    if (updatedRow?.brand_id) {
+      try {
+        await pool.query(
+          `UPDATE \`imago_hr_db\`.\`hr_brand_partners\`
+           SET monthly_base_subsidy = ?,
+               min_units_threshold = ?
+           WHERE retail_brand_id = ?`,
+          [
+            Number(updatedRow.promoter_subsidy_amount_per_rep || 28000),
+            Number(updatedRow.promoter_min_units_threshold || 25),
+            updatedRow.brand_id
+          ]
+        );
+      } catch (syncErr) {
+        console.warn('[SalesCommand] HR brand partner SLA sync notice on update:', syncErr);
+      }
+    }
+
+    return { ...updatedRow, success: true, message: 'OEM Contract updated successfully' };
   }
 
   /**
@@ -1945,6 +2579,39 @@ export class SalesCommandService {
         gap_to_qualify: gapToQualify
       };
     });
+  }
+
+  /**
+   * Compute Top Velocity OEM Brand dynamically from live spiff payout ledger & specialist assignments
+   */
+  async getTopSpiffVelocityBrand(campaignId?: string): Promise<{
+    brand_name: string;
+    units_sold: number;
+    spiff_accrued: number;
+  } | null> {
+    let sql = `
+      SELECT
+        COALESCE(sa.brand_name, c.target_brand_name, 'Multi-Brand') AS brand_name,
+        COUNT(l.id) AS units_sold,
+        COALESCE(SUM(l.earned_amount), 0) AS spiff_accrued
+      FROM ho_incentive_payout_ledger l
+      LEFT JOIN retail_brand_specialist_assignments sa ON l.employee_id = sa.employee_id
+      LEFT JOIN ho_sales_incentive_campaigns c ON l.campaign_id = c.id
+    `;
+    const params: any[] = [];
+    if (campaignId) {
+      sql += ` WHERE l.campaign_id = ? `;
+      params.push(campaignId);
+    }
+    sql += ` GROUP BY COALESCE(sa.brand_name, c.target_brand_name, 'Multi-Brand')
+             ORDER BY units_sold DESC, spiff_accrued DESC LIMIT 1`;
+    const [rows]: any = await pool.query(sql, params);
+    if (!rows || rows.length === 0) return null;
+    return {
+      brand_name: rows[0].brand_name,
+      units_sold: Number(rows[0].units_sold || 0),
+      spiff_accrued: Number(rows[0].spiff_accrued || 0)
+    };
   }
 
   /**

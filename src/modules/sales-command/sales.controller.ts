@@ -48,10 +48,24 @@ export class SalesCommandController {
     }
   }
 
+  async getAvailableMonths(_req: Request, res: Response) {
+    try {
+      const data = await salesCommandService.getAvailableFiscalMonths();
+      res.json({
+        success: true,
+        data
+      });
+    } catch (error: any) {
+      console.error('[SalesCommandController] Error fetching available months:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+
   async getPacing(req: Request, res: Response) {
     try {
-      const fiscalMonth = (req.query.fiscal_month as string) || '2026-10';
-      const pacing = await salesCommandService.getLivePacingOverview(fiscalMonth);
+      const fiscalMonth = (req.query.fiscal_month as string) || 'ALL';
+      const branchId = (req.query.branch_id as string) || (req as any).branchScope?.targetBranchId;
+      const pacing = await salesCommandService.getLivePacingOverview(fiscalMonth, branchId);
       res.json({
         success: true,
         data: pacing
@@ -64,7 +78,9 @@ export class SalesCommandController {
 
   async getOemRebates(req: Request, res: Response) {
     try {
-      const fiscalQuarter = (req.query.fiscal_quarter as string) || '2026-Q4';
+      const now = new Date();
+      const defaultQuarter = `${now.getFullYear()}-Q${Math.floor(now.getMonth() / 3) + 1}`;
+      const fiscalQuarter = (req.query.fiscal_quarter as string) || defaultQuarter;
       const data = await salesCommandService.getOemRebatesDashboard(fiscalQuarter);
       res.json({
         success: true,
@@ -79,7 +95,8 @@ export class SalesCommandController {
   async getPromoterProductivity(req: Request, res: Response) {
     try {
       const branchId = (req.query.branch_id as string) || (req as any).branchScope?.targetBranchId;
-      const data = await salesCommandService.getPromoterProductivity(branchId);
+      const fiscalQuarter = req.query.fiscal_quarter ? String(req.query.fiscal_quarter) : undefined;
+      const data = await salesCommandService.getPromoterProductivity(branchId, fiscalQuarter);
       res.json({
         success: true,
         data
@@ -360,10 +377,14 @@ export class SalesCommandController {
   async getSpiffLeaderboard(req: Request, res: Response) {
     try {
       const campaignId = req.query.campaign_id ? String(req.query.campaign_id) : undefined;
-      const leaderboard = await salesCommandService.getSpiffLeaderboard(campaignId);
+      const [leaderboard, topVelocityBrand] = await Promise.all([
+        salesCommandService.getSpiffLeaderboard(campaignId),
+        salesCommandService.getTopSpiffVelocityBrand(campaignId).catch(() => null)
+      ]);
       res.json({
         success: true,
         count: leaderboard.length,
+        top_velocity_brand: topVelocityBrand,
         data: leaderboard
       });
     } catch (error: any) {

@@ -9,7 +9,8 @@ const router = Router();
 router.get('/targets', optionalAuthenticateJwt, (req, res) => salesCommandController.getTargets(req, res));
 router.post('/targets', authenticateJwt, requirePermission('sales:quota:manage'), (req, res) => salesCommandController.upsertTargets(req, res));
 
-// Real-Time Multi-Branch Revenue Pacing
+// Real-Time Multi-Branch Revenue Pacing & Fiscal Months Discovery
+router.get('/available-months', optionalAuthenticateJwt, (req, res) => salesCommandController.getAvailableMonths(req, res));
 router.get('/pacing', optionalAuthenticateJwt, requireBranchScope('branch_id'), (req, res) => salesCommandController.getPacing(req, res));
 
 // OEM Brand Contracts & Rebates
