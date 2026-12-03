@@ -28,6 +28,8 @@ app.get('/health', async (req: Request, res: Response) => {
       port: PORT,
       database: 'imago_footfall_db',
       dbConnected: Boolean(rows[0]?.healthy),
+      uptime: Math.round(process.uptime()),
+      memoryRssMb: Math.round((process.memoryUsage().rss / 1048576) * 10) / 10,
       timestamp: new Date().toISOString()
     });
   } catch (error: any) {

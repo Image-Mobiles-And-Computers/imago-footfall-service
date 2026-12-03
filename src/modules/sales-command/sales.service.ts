@@ -1355,11 +1355,17 @@ export class SalesCommandService {
   }
 
   /**
-   * Fetch in-store brand promoter productivity & subsidy protection monitor
+   * Fetch in-store brand promoter productivity & subsidy protection monitor.
+   * Authoritative Source of Truth:
+   *   1. imago_hr_db.hr_employees (ACTIVE + BRAND_PROMOTER + valid brand_partner_id)
+   *   2. imago_hr_db.hr_brand_partners (ACTIVE OEM partner with retail_brand_id)
+   *   3. imago_org_db.branches (SHOWROOM retail facilities only)
+   *   4. STRICT INNER JOIN ho_brand_oem_contracts (active OEM Manufacturer Agreement required —
+   *      uncontracted brands such as Sony can never appear in Subsidy Protection tabs)
    */
   async getPromoterProductivity(branchId?: string, fiscalQuarter?: string): Promise<any> {
     const scopedBranchId = await this.resolveShowroomBranchFilter(branchId);
-    const branchFilter = scopedBranchId ? 'AND sa.branch_id = ?' : '';
+    const branchFilter = scopedBranchId ? 'AND he.branch_id = ?' : '';
 
     const now = new Date();
     const currentQtr = fiscalQuarter || `${now.getFullYear()}-Q${Math.floor(now.getMonth() / 3) + 1}`;
@@ -1371,19 +1377,20 @@ export class SalesCommandService {
 
     const [rows]: any = await pool.query(`
       SELECT 
-        sa.id as assignment_id,
-        sa.employee_id,
-        sa.employee_code,
-        sa.employee_name,
-        sa.branch_id,
-        COALESCE(b.name, sa.branch_name) as branch_name,
+        COALESCE(sa.id, he.id) as assignment_id,
+        COALESCE(he.user_id, he.id) as employee_id,
+        he.employee_code,
+        COALESCE(u.full_name, uo.full_name, sa.employee_name, he.employee_code) as employee_name,
+        he.branch_id,
+        b.name as branch_name,
         COALESCE(b.code, '') as branch_code,
-        sa.brand_id,
-        sa.brand_name,
-        sa.specialist_type,
-        sa.monthly_target_units,
-        sa.monthly_subsidy_amount,
-        sa.is_paging_enabled,
+        bp.retail_brand_id as brand_id,
+        COALESCE(rbm.name, bp.brand_name) as brand_name,
+        rbm.brand_color,
+        'BRAND_PROMOTER' as specialist_type,
+        COALESCE(NULLIF(c.promoter_min_units_threshold, 0), NULLIF(bp.min_units_threshold, 0), NULLIF(sa.monthly_target_units, 0), 25) as monthly_target_units,
+        COALESCE(NULLIF(c.promoter_subsidy_amount_per_rep, 0), NULLIF(bp.monthly_base_subsidy, 0), NULLIF(sa.monthly_subsidy_amount, 0), 28000) as monthly_subsidy_amount,
+        COALESCE(sa.is_paging_enabled, 1) as is_paging_enabled,
         COALESCE(s.name, 'General Showroom Shift') as shift_name,
         COALESCE(CONCAT(TIME_FORMAT(s.start_time, '%H:%i'), ' - ', TIME_FORMAT(s.end_time, '%H:%i')), '10:00 - 19:00') as shift_timings,
         COALESCE(fs.current_status, 'AVAILABLE') as floor_status,
@@ -1396,28 +1403,50 @@ export class SalesCommandService {
         c.rebate_structure_type,
         c.promoter_min_units_threshold,
         c.promoter_subsidy_amount_per_rep
-      FROM retail_brand_specialist_assignments sa
-      LEFT JOIN retail_conversions rc ON (
-        rc.sales_employee_id = sa.employee_id 
-        AND (rc.brand_id = sa.brand_id OR rc.brand_name LIKE CONCAT('%', sa.brand_name, '%'))
-      )
-      LEFT JOIN imago_org_db.branches b ON b.id = sa.branch_id
-      LEFT JOIN imago_hr_db.hr_employees he ON he.id = sa.employee_id
+      FROM imago_hr_db.hr_employees he
+      INNER JOIN imago_hr_db.hr_brand_partners bp
+        ON he.brand_partner_id = bp.id
+        AND bp.is_active = 1
+        AND bp.retail_brand_id IS NOT NULL
+      INNER JOIN imago_org_db.branches b
+        ON b.id = he.branch_id
+        AND b.type = 'SHOWROOM'
+      INNER JOIN (
+        SELECT c1.*
+        FROM ho_brand_oem_contracts c1
+        WHERE c1.is_active = 1
+          AND c1.id = (
+            SELECT c2.id
+            FROM ho_brand_oem_contracts c2
+            WHERE c2.brand_id = c1.brand_id AND c2.is_active = 1
+            ORDER BY (c2.fiscal_quarter = ?) DESC, c2.fiscal_quarter DESC, c2.id DESC
+            LIMIT 1
+          )
+      ) c ON c.brand_id = bp.retail_brand_id
+      LEFT JOIN retail_brand_master rbm ON rbm.id = bp.retail_brand_id
+      LEFT JOIN imago_iam_db.users u ON u.id = he.user_id
+      LEFT JOIN imago_org_db.users uo ON uo.id = he.user_id
       LEFT JOIN imago_hr_db.hr_shifts s ON he.shift_id = s.id
-      LEFT JOIN retail_staff_floor_status fs ON fs.employee_id = sa.employee_id
-      LEFT JOIN ho_brand_oem_contracts c ON (
-        c.brand_id = sa.brand_id 
-        AND c.fiscal_quarter = ?
-        AND c.is_active = 1
+      LEFT JOIN retail_staff_floor_status fs ON fs.employee_id = COALESCE(he.user_id, he.id)
+      LEFT JOIN retail_brand_specialist_assignments sa
+        ON sa.employee_id = COALESCE(he.user_id, he.id) AND sa.is_active = 1
+      LEFT JOIN retail_conversions rc ON (
+        rc.sales_employee_id = COALESCE(he.user_id, he.id)
+        AND (rc.brand_id = bp.retail_brand_id OR rc.brand_name LIKE CONCAT('%', COALESCE(rbm.name, bp.brand_name), '%'))
       )
-      WHERE sa.is_active = 1 ${branchFilter}
-      GROUP BY 
-        sa.id, sa.employee_id, sa.employee_code, sa.employee_name, 
-        sa.branch_id, sa.branch_name, b.name, b.code, sa.brand_id, sa.brand_name, 
-        sa.specialist_type, sa.monthly_target_units, sa.monthly_subsidy_amount, 
+      WHERE he.status = 'ACTIVE'
+        AND he.employment_type = 'BRAND_PROMOTER'
+        ${branchFilter}
+      GROUP BY
+        COALESCE(sa.id, he.id), COALESCE(he.user_id, he.id), he.employee_code,
+        COALESCE(u.full_name, uo.full_name, sa.employee_name, he.employee_code),
+        he.branch_id, b.name, b.code, bp.retail_brand_id,
+        COALESCE(rbm.name, bp.brand_name), rbm.brand_color,
+        c.promoter_min_units_threshold, bp.min_units_threshold, sa.monthly_target_units,
+        c.promoter_subsidy_amount_per_rep, bp.monthly_base_subsidy, sa.monthly_subsidy_amount,
         sa.is_paging_enabled, s.name, s.start_time, s.end_time, fs.current_status,
-        c.id, c.brand_name, c.rebate_percentage, c.rebate_structure_type, c.promoter_min_units_threshold, c.promoter_subsidy_amount_per_rep
-      ORDER BY units_sold_mtd DESC, sa.employee_name ASC
+        c.id, c.brand_name, c.rebate_percentage, c.rebate_structure_type
+      ORDER BY units_sold_mtd DESC, employee_name ASC
     `, params);
 
     const promoters = rows.map((r: any) => {
@@ -1448,8 +1477,9 @@ export class SalesCommandService {
         branch_code: r.branch_code || 'BR-SH',
         brand_id: r.brand_id,
         brand_name: r.brand_name,
-        oem_contract_id: r.oem_contract_id || null,
-        oem_contract_name: r.oem_contract_name || null,
+        brand_color: r.brand_color || null,
+        oem_contract_id: r.oem_contract_id,
+        oem_contract_name: r.oem_contract_name,
         rebate_percentage: r.rebate_percentage ? Number(r.rebate_percentage) : null,
         rebate_structure_type: r.rebate_structure_type || 'PROMOTER_SUBSIDY',
         specialist_type: r.specialist_type,
@@ -1633,23 +1663,34 @@ export class SalesCommandService {
       );
     }
 
-    // Synchronize imago_hr_db.hr_employees if match exists
+    // Synchronize imago_hr_db.hr_employees dynamically via hr_brand_partners lookup
     try {
-      const hrPartnerMap: Record<string, string> = {
-        'Apple': 'brand-apple-01',
-        'Samsung': 'brand-samsung-02',
-        'OnePlus': 'brand-oneplus-03',
-        'Oppo': 'brand-oppo-04',
-        'Vivo': 'brand-vivo-05',
-        'Xiaomi': 'brand-xiaomi-06'
-      };
-      const hrPartnerId = brandName ? hrPartnerMap[brandName] : null;
+      let hrPartnerId: string | null = null;
+      if (brandId || brandName) {
+        const [bpRows]: any = await pool.query(
+          `SELECT id FROM imago_hr_db.hr_brand_partners
+           WHERE is_active = 1
+             AND (id = ? OR retail_brand_id = ? OR LOWER(brand_name) LIKE CONCAT('%', LOWER(?), '%'))
+           LIMIT 1`,
+          [brandId || '', brandId || '', brandName || '']
+        );
+        if (bpRows.length > 0) {
+          hrPartnerId = bpRows[0].id;
+        }
+      }
       if (hrPartnerId) {
         await pool.query(
-          `UPDATE imago_hr_db.hr_employees 
+          `UPDATE imago_hr_db.hr_employees
            SET brand_partner_id = ?, employment_type = ?
-           WHERE user_id = ?`,
-          [hrPartnerId, specialistType === 'BRAND_PROMOTER' ? 'BRAND_PROMOTER' : 'FULL_TIME_INTERNAL', employeeId]
+           WHERE user_id = ? OR id = ?`,
+          [hrPartnerId, specialistType === 'BRAND_PROMOTER' ? 'BRAND_PROMOTER' : 'FULL_TIME_INTERNAL', employeeId, employeeId]
+        );
+      } else if (specialistType !== 'BRAND_PROMOTER') {
+        await pool.query(
+          `UPDATE imago_hr_db.hr_employees
+           SET brand_partner_id = NULL, employment_type = 'FULL_TIME_INTERNAL'
+           WHERE user_id = ? OR id = ?`,
+          [employeeId, employeeId]
         );
       }
     } catch (hrErr) {
