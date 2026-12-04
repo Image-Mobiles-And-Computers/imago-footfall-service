@@ -92,6 +92,26 @@ export class SalesCommandController {
     }
   }
 
+  async getOemSalesDetails(req: Request, res: Response) {
+    try {
+      const now = new Date();
+      const defaultQuarter = `${now.getFullYear()}-Q${Math.floor(now.getMonth() / 3) + 1}`;
+      const data = await salesCommandService.getOemSalesDetails({
+        brandId: req.query.brand_id ? String(req.query.brand_id) : undefined,
+        brandName: req.query.brand_name ? String(req.query.brand_name) : undefined,
+        fiscalQuarter: req.query.fiscal_quarter ? String(req.query.fiscal_quarter) : defaultQuarter,
+        year: req.query.year ? Number(req.query.year) : undefined,
+        month: req.query.month ? Number(req.query.month) : undefined,
+        employeeId: req.query.employee_id ? String(req.query.employee_id) : undefined,
+        branchId: req.query.branch_id ? String(req.query.branch_id) : undefined
+      });
+      res.json({ success: true, data });
+    } catch (error: any) {
+      console.error('[SalesCommandController] Error fetching OEM POS sales details:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+
   async getPromoterProductivity(req: Request, res: Response) {
     try {
       const branchId = (req.query.branch_id as string) || (req as any).branchScope?.targetBranchId;
@@ -174,6 +194,8 @@ export class SalesCommandController {
       const {
         walkin_session_id,
         branch_id,
+        terminal_id,
+        source,
         cashier_user_id,
         cashier_name,
         customer_phone,
@@ -196,6 +218,8 @@ export class SalesCommandController {
       const ticket = await salesCommandService.createDiscountTicket({
         walkin_session_id,
         branch_id,
+        terminal_id,
+        source,
         cashier_user_id: cashier_user_id || (req as any).user?.id,
         cashier_name: cashier_name || (req as any).user?.name,
         customer_phone: customer_phone || 'Customer Phone',
@@ -256,6 +280,29 @@ export class SalesCommandController {
       });
     } catch (error: any) {
       console.error('[SalesCommandController] Error fetching ticket by session:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+
+  async getTicketByIdEndpoint(req: Request, res: Response) {
+    try {
+      const ticket = await salesCommandService.getTicketById(String(req.params.id));
+      res.json({ success: true, data: ticket });
+    } catch (error: any) {
+      res.status(404).json({ success: false, error: error.message });
+    }
+  }
+
+  async getTicketByAuthCode(req: Request, res: Response) {
+    try {
+      const code = String(req.params.code || req.query.code || '');
+      const ticket = await salesCommandService.getTicketByAuthCode(code);
+      if (!ticket) {
+        return res.status(404).json({ success: false, error: `Authorization code "${code}" not found.` });
+      }
+      res.json({ success: true, data: ticket });
+    } catch (error: any) {
+      console.error('[SalesCommandController] Error verifying discount auth code:', error);
       res.status(500).json({ success: false, error: error.message });
     }
   }

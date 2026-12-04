@@ -7,12 +7,24 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
   const connection = await pool.getConnection();
   try {
     const session_id = req.body.session_id || req.body.sessionId;
-    const branch_id = req.body.branch_id || req.body.branchId || req.body.branch || 'c9832255-2791-401d-88b5-a3d2c870c533';
+    const rawBranchId = req.body.branch_id || req.body.branchId || req.body.branch || 'c9832255-2791-401d-88b5-a3d2c870c533';
+    const pos_transaction_id = req.body.transaction_id || req.body.transactionId || null;
     const invoice_number = req.body.invoice_number || req.body.invoiceNumber;
     const invoice_amount = req.body.invoice_amount || req.body.invoiceAmount || req.body.netPayable || req.body.totalAmount;
     const customer_phone = req.body.customer_phone || req.body.customerPhone;
     const customer_name = req.body.customer_name || req.body.customerName;
-    const payment_method = req.body.payment_method || req.body.paymentMethod || 'SPLIT';
+    const rawPayMethod = String(req.body.payment_method || req.body.paymentMethod || 'MIXED').toUpperCase();
+    const payment_method = rawPayMethod === 'CASH'
+      ? 'CASH'
+      : rawPayMethod === 'UPI'
+        ? 'UPI'
+        : rawPayMethod.includes('DEBIT')
+          ? 'DEBIT_CARD'
+          : rawPayMethod.includes('CARD') || rawPayMethod.includes('CREDIT')
+            ? 'CREDIT_CARD'
+            : rawPayMethod.includes('EMI') || rawPayMethod.includes('FINANCE')
+              ? 'FINANCE_EMI'
+              : 'MIXED';
     const sales_employee_id = req.body.sales_employee_id || req.body.salesEmployeeId;
     const sales_employee_name = req.body.sales_employee_name || req.body.salesEmployeeName;
     const sold_skus = req.body.sold_skus || req.body.soldSkus || req.body.items;
@@ -24,18 +36,30 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
       });
     }
 
-    // Normalize legacy HQ corporate ID to Indiranagar Flagship showroom
-    let effectiveBranchId = branch_id;
-    if (effectiveBranchId === '1aea7937-4abc-4bb3-bb48-283172b49b8c' || effectiveBranchId === 'BR-SH-INDIRA') {
-      effectiveBranchId = 'c9832255-2791-401d-88b5-a3d2c870c533';
+    // Dynamically resolve any showroom branch code (e.g. BR-SH-INDIRA, BR-SH-KORA, BR-SH-JAYA) to Org UUID
+    let effectiveBranchId = rawBranchId;
+    try {
+      if (effectiveBranchId === '1aea7937-4abc-4bb3-bb48-283172b49b8c') {
+        effectiveBranchId = 'c9832255-2791-401d-88b5-a3d2c870c533';
+      } else {
+        const [brRows]: any = await connection.query(
+          `SELECT id FROM imago_org_db.branches WHERE id = ? OR UPPER(code) = UPPER(?) LIMIT 1`,
+          [rawBranchId, rawBranchId]
+        );
+        if (brRows[0]?.id) {
+          effectiveBranchId = brRows[0].id;
+        }
+      }
+    } catch {
+      if (effectiveBranchId === 'BR-SH-INDIRA') effectiveBranchId = 'c9832255-2791-401d-88b5-a3d2c870c533';
     }
 
     await connection.beginTransaction();
 
     // 1. Idempotency Check: Avoid double-counting duplicate webhooks
     const [existingConv]: any = await connection.query(
-      'SELECT id, session_id FROM retail_conversions WHERE invoice_number = ?',
-      [invoice_number]
+      'SELECT id, session_id FROM retail_conversions WHERE invoice_number = ? OR (pos_transaction_id IS NOT NULL AND pos_transaction_id = ?)',
+      [invoice_number, pos_transaction_id || '__NONE__']
     );
 
     if (existingConv[0]) {
@@ -50,24 +74,28 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
 
     let targetSessionId: string | null = session_id || null;
     let matchType = targetSessionId ? 'MATCHED_WALKIN' : 'DIRECT_CHECKOUT';
+    let matchedEmployeeId: string | null = sales_employee_id || null;
+    let matchedEmployeeName: string | null = sales_employee_name || null;
 
-    // 2. Reconciliation search: Match active walk-in within 4-hour window if session_id was not explicitly passed
-    if (!targetSessionId && customer_phone && customer_phone.trim().length >= 10) {
-      const cleanPhone = customer_phone.trim();
+    // 2. Reconciliation search: Match active walk-in by normalized 10-digit mobile number if session_id was not passed
+    const cleanPhone10 = String(customer_phone || '').replace(/\D/g, '').slice(-10);
+    if (!targetSessionId && cleanPhone10.length === 10) {
       const [candidates]: any = await connection.query(
         `SELECT id, status, entered_at, assigned_employee_id, assigned_employee_name
          FROM retail_walkin_sessions
-         WHERE branch_id = ?
-           AND customer_phone = ?
+         WHERE (branch_id = ? OR branch_id = ?)
+           AND RIGHT(REPLACE(REPLACE(COALESCE(customer_phone, ''), ' ', ''), '+91', ''), 10) = ?
            AND status IN ('ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED')
          ORDER BY entered_at DESC
          LIMIT 1`,
-        [branch_id, cleanPhone]
+        [effectiveBranchId, rawBranchId, cleanPhone10]
       );
 
       if (candidates[0]) {
         targetSessionId = candidates[0].id;
         matchType = 'MATCHED_WALKIN';
+        matchedEmployeeId = matchedEmployeeId || candidates[0].assigned_employee_id;
+        matchedEmployeeName = matchedEmployeeName || candidates[0].assigned_employee_name;
       }
     }
 
@@ -76,22 +104,22 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
       matchType = 'DIRECT_CHECKOUT';
       targetSessionId = uuidv4();
       const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const sessionNumber = `WIN-${todayStr}-DIR-${invoice_number.slice(-4)}`;
+      const sessionNumber = `WIN-${todayStr}-DIR-${invoice_number.replace(/[^A-Z0-9]/gi, '').slice(-4)}-${targetSessionId.slice(0, 3).toUpperCase()}`;
 
       await connection.query(
         `INSERT INTO retail_walkin_sessions (
           id, branch_id, session_number, customer_phone, customer_name, customer_type,
           primary_category_name, assigned_employee_id, assigned_employee_name,
           status, entered_at, exited_at, dwell_duration_seconds
-        ) VALUES (?, ?, ?, ?, ?, 'NEW', 'Direct Checkout', ?, ?, 'CONVERTED', NOW(), NOW(), 120)`,
+        ) VALUES (?, ?, ?, ?, ?, 'NEW', 'POS Direct Checkout', ?, ?, 'CONVERTED', NOW(), NOW(), 120)`,
         [
           targetSessionId,
-          branch_id,
+          effectiveBranchId,
           sessionNumber,
           customer_phone || null,
           customer_name || 'Walk-In Customer',
-          sales_employee_id || null,
-          sales_employee_name || 'Cashier Desk'
+          matchedEmployeeId || null,
+          matchedEmployeeName || 'Cashier Desk'
         ]
       );
     } else {
@@ -108,53 +136,74 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
       );
     }
 
-    // 4. Record converted sale in retail_conversions
+    // 4. Record converted sale in retail_conversions with full POS + SKU + Serial/IMEI linkage
     const conversionId = uuidv4();
     const hasWarrantyAttach = Boolean(
-      req.body.has_warranty_attach || 
+      req.body.has_warranty_attach ||
       (Array.isArray(sold_skus) && sold_skus.some((s: any) => s.warranty_attached || /care|warranty|applecare/i.test(s.name || '')))
     );
-    let brandName = req.body.brand_name || (
-      Array.isArray(sold_skus) && sold_skus.length > 0
-        ? (/iphone|macbook|ipad|apple/i.test(sold_skus[0].name) ? 'Apple India' : /galaxy|samsung/i.test(sold_skus[0].name) ? 'Samsung Electronics' : /oneplus/i.test(sold_skus[0].name) ? 'OnePlus' : null)
-        : null
-    );
     const productSku = req.body.product_sku || (Array.isArray(sold_skus) && sold_skus[0]?.sku ? sold_skus[0].sku : null);
+    const serialNumber = req.body.serial_number || req.body.serialNumber || (Array.isArray(sold_skus) && sold_skus[0]?.serial ? sold_skus[0].serial : null);
+
+    let brandName: string | null = req.body.brand_name || null;
+    if (!brandName && productSku) {
+      try {
+        const [skuRows]: any = await connection.query(
+          `SELECT brand_name FROM imago_inventory_db.inv_catalog_skus WHERE sku_code = ? LIMIT 1`,
+          [productSku]
+        );
+        if (skuRows[0]?.brand_name) brandName = skuRows[0].brand_name;
+      } catch {
+        // fallback below
+      }
+    }
+    if (!brandName && Array.isArray(sold_skus) && sold_skus.length > 0) {
+      const n = String(sold_skus[0].name || '');
+      brandName = /iphone|macbook|ipad|apple|airpods|vision/i.test(n)
+        ? 'Apple'
+        : /galaxy|samsung/i.test(n)
+          ? 'Samsung'
+          : /oneplus/i.test(n)
+            ? 'OnePlus'
+            : null;
+    }
 
     // Resolve brand FK against retail_brand_master (by id, code, or name)
     let brandId: string | null = null;
     if (req.body.brand_id || brandName) {
       const [brandRows]: any = await connection.query(
         `SELECT id, name FROM retail_brand_master
-         WHERE id = ? OR UPPER(code) = UPPER(?) OR ? LIKE CONCAT('%', name, '%')
+         WHERE id = ? OR UPPER(code) = UPPER(?) OR ? LIKE CONCAT('%', name, '%') OR name LIKE CONCAT('%', ?, '%')
          ORDER BY (id = ?) DESC LIMIT 1`,
-        [req.body.brand_id || '', brandName || '', brandName || '', req.body.brand_id || '']
+        [req.body.brand_id || '', brandName || '', brandName || '', brandName || '', req.body.brand_id || '']
       );
       if (brandRows.length) {
         brandId = brandRows[0].id;
-        brandName = brandName || brandRows[0].name;
+        brandName = brandRows[0].name;
       }
     }
 
     await connection.query(
       `INSERT INTO retail_conversions (
-        id, session_id, branch_id, invoice_number, invoice_amount, payment_method,
-        sales_employee_id, sales_employee_name, sold_skus, has_warranty_attach, brand_name, brand_id, product_sku, converted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+        id, session_id, branch_id, invoice_number, pos_transaction_id, invoice_amount, payment_method,
+        sales_employee_id, sales_employee_name, sold_skus, has_warranty_attach, brand_name, brand_id, product_sku, serial_number, converted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
       [
         conversionId,
         targetSessionId,
         effectiveBranchId,
         invoice_number,
+        pos_transaction_id,
         invoice_amount,
         payment_method || 'UPI',
-        sales_employee_id || null,
-        sales_employee_name || null,
+        matchedEmployeeId || null,
+        matchedEmployeeName || null,
         JSON.stringify(sold_skus || []),
         hasWarrantyAttach ? 1 : 0,
         brandName,
         brandId,
-        productSku
+        productSku,
+        serialNumber
       ]
     );
 
@@ -181,24 +230,30 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
           salesEmployeeId: sales_employee_id,
           salesEmployeeName: sales_employee_name,
           invoiceNumber: invoice_number,
-          brandName: brandName
+          brandName: brandName || undefined
         }
       );
     } catch (pacingErr) {
       console.error('[POS Webhook] Failed to update HO sales pacing:', pacingErr);
     }
 
-    // 7. Stamp remote price exception ticket if discount authorization code or ticket ID was linked
+    // 7. Stamp remote price exception ticket if discount authorization code, ticket ID, walkin session, or phone matched
     try {
       const discountTicketId = req.body.discount_ticket_id || null;
       const authCode = req.body.authorization_code || null;
-      if (discountTicketId || authCode || targetSessionId) {
+      const cleanPhone = String(customer_phone || '').replace(/\D/g, '').slice(-10);
+      if (discountTicketId || authCode || targetSessionId || cleanPhone.length === 10) {
         await connection.query(
           `UPDATE ho_price_exception_requests
            SET converted_invoice_number = ?
-           WHERE (id = ? OR authorization_code = ? OR (walkin_session_id = ? AND status = 'APPROVED'))
-             AND converted_invoice_number IS NULL`,
-          [invoice_number, discountTicketId, authCode, targetSessionId]
+           WHERE converted_invoice_number IS NULL
+             AND (
+               id = ?
+               OR UPPER(authorization_code) = UPPER(?)
+               OR (walkin_session_id = ? AND status IN ('APPROVED', 'COUNTER_OFFERED'))
+               OR (? != '' AND RIGHT(REPLACE(REPLACE(COALESCE(customer_phone, ''), ' ', ''), '+91', ''), 10) = ? AND status IN ('APPROVED', 'COUNTER_OFFERED'))
+             )`,
+          [invoice_number, discountTicketId, authCode || '', targetSessionId, cleanPhone, cleanPhone]
         );
       }
     } catch (ticketErr) {
@@ -225,48 +280,10 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
   }
 };
 
-export const simulatePosSale = async (req: Request, res: Response) => {
-  try {
-    const { session_id, branch_id, invoice_amount, payment_method, sku_name } = req.body;
-    let targetPhone = null;
-    let targetBranch = branch_id;
-    let targetStaffId = null;
-    let targetStaffName = null;
-
-    if (session_id) {
-      const [rows]: any = await pool.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [session_id]);
-      if (!rows[0]) {
-        return res.status(404).json({ success: false, message: 'Walk-in session not found' });
-      }
-      if (rows[0].status === 'CONVERTED') {
-        return res.status(400).json({ success: false, message: 'This customer walk-in session has already been converted into a Converted.' });
-      }
-      targetPhone = rows[0].customer_phone;
-      targetBranch = rows[0].branch_id;
-      targetStaffId = rows[0].assigned_employee_id;
-      targetStaffName = rows[0].assigned_employee_name;
-    }
-
-    const simInvoice = `INV-${Date.now().toString().slice(-6)}`;
-    const simAmount = invoice_amount || 79900.00;
-
-    // Dispatch internally through POS webhook handler
-    const simPayload = {
-      session_id: session_id || null,
-      branch_id: targetBranch,
-      invoice_number: simInvoice,
-      invoice_amount: simAmount,
-      customer_phone: targetPhone || '9876543210',
-      customer_name: 'Simulated Shopper',
-      payment_method: payment_method || 'UPI',
-      sales_employee_id: targetStaffId,
-      sales_employee_name: targetStaffName,
-      sold_skus: [{ name: sku_name || 'Apple iPhone 16 128GB', qty: 1, price: simAmount }]
-    };
-
-    req.body = simPayload;
-    return handlePosWebhook(req, res);
-  } catch (error: any) {
-    res.status(500).json({ success: false, message: 'Failed to simulate Converted', error: error.message });
-  }
+export const simulatePosSale = async (_req: Request, res: Response) => {
+  return res.status(410).json({
+    success: false,
+    code: 'MANUAL_SIMULATION_RETIRED',
+    message: 'Simulated/manual floor conversions are retired. Complete checkout in the POS Terminal to automatically generate a verified invoice, deduct inventory stock, and convert the walk-in session.'
+  });
 };

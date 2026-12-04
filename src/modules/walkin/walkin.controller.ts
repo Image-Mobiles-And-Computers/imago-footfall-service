@@ -140,6 +140,7 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
                WHEN s.status = 'ENTERED' AND TIMESTAMPDIFF(MINUTE, s.entered_at, NOW()) >= 5 THEN TRUE 
                ELSE FALSE 
              END as is_unassisted_alert,
+             t.id as ho_discount_ticket_id,
              t.ticket_number as ho_ticket_number,
              t.requested_discount as ho_requested_discount,
              t.approved_discount as ho_approved_discount,
@@ -149,6 +150,8 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
              t.product_sku as ho_product_sku,
              t.mrp as ho_mrp,
              t.discount_reason as ho_discount_reason,
+             COALESCE(NULLIF(t.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
+             COALESCE(NULLIF(t.product_name, ''), NULLIF(s.requested_product_name, '')) as intent_sku_name,
              GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), t.expires_at)) as ho_sla_remaining_seconds,
              vip.vip_tier as vip_tier,
              vip.loyalty_points_balance as loyalty_points_balance,
@@ -328,119 +331,12 @@ export const logLostOpportunity = async (req: AuthRequest, res: Response) => {
   }
 };
 
-export const manualLinkConversion = async (req: AuthRequest, res: Response) => {
-  const connection = await pool.getConnection();
-  try {
-    const { id } = req.params;
-    const { invoice_number, invoice_amount, payment_method, sold_skus } = req.body;
-
-    if (!invoice_number || !invoice_amount) {
-      return res.status(400).json({ success: false, message: 'invoice_number and invoice_amount are required' });
-    }
-
-    await connection.beginTransaction();
-
-    const [sessionRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
-    if (!sessionRows[0]) {
-      return res.status(404).json({ success: false, message: 'Session not found' });
-    }
-    const session = sessionRows[0];
-
-    if (!isGlobalUser(req) && req.user?.branch_id && session.branch_id !== req.user.branch_id) {
-      await connection.rollback();
-      return res.status(403).json({ success: false, message: 'Forbidden: Cannot convert sessions for another branch' });
-    }
-
-    // Mark session as CONVERTED
-    await connection.query(
-      `UPDATE retail_walkin_sessions
-       SET status = 'CONVERTED',
-           exited_at = NOW(),
-           dwell_duration_seconds = TIMESTAMPDIFF(SECOND, entered_at, NOW())
-       WHERE id = ?`,
-      [id]
-    );
-
-    // Normalize legacy HQ corporate ID to Indiranagar Flagship showroom
-    let targetBranch = session.branch_id;
-    if (targetBranch === '1aea7937-4abc-4bb3-bb48-283172b49b8c') {
-      targetBranch = 'c9832255-2791-401d-88b5-a3d2c870c533';
-    }
-
-    const hasWarrantyAttach = Boolean(req.body.has_warranty_attach);
-    let brandName = req.body.brand_name || null;
-    const productSku = req.body.product_sku || null;
-
-    // Resolve brand FK against retail_brand_master (by id, code, or name)
-    let brandId: string | null = null;
-    if (req.body.brand_id || brandName) {
-      const [brandRows]: any = await connection.query(
-        `SELECT id, name FROM retail_brand_master
-         WHERE id = ? OR UPPER(code) = UPPER(?) OR ? LIKE CONCAT('%', name, '%')
-         ORDER BY (id = ?) DESC LIMIT 1`,
-        [req.body.brand_id || '', brandName || '', brandName || '', req.body.brand_id || '']
-      );
-      if (brandRows.length) {
-        brandId = brandRows[0].id;
-        brandName = brandName || brandRows[0].name;
-      }
-    }
-
-    // Record conversion
-    await connection.query(
-      `INSERT INTO retail_conversions (
-        id, session_id, branch_id, invoice_number, invoice_amount, payment_method,
-        sales_employee_id, sales_employee_name, sold_skus, has_warranty_attach, brand_name, brand_id, product_sku, converted_at
-      ) VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-      [
-        id,
-        targetBranch,
-        invoice_number,
-        invoice_amount,
-        payment_method || 'UPI',
-        req.user?.id || session.assigned_employee_id,
-        req.user?.full_name || session.assigned_employee_name,
-        JSON.stringify(sold_skus || []),
-        hasWarrantyAttach ? 1 : 0,
-        brandName,
-        brandId,
-        productSku
-      ]
-    );
-
-    await connection.query(
-      `INSERT INTO retail_session_timeline (id, session_id, from_status, to_status, triggered_by_user_id, notes)
-       VALUES (UUID(), ?, ?, 'CONVERTED', ?, ?)`,
-      [id, session.status, req.user?.id || null, `Manually linked to Invoice #${invoice_number}`]
-    );
-
-    // Real-time Head Office Sales Command pacing update & Spiff Contest Accrual
-    try {
-      const unitsCount = Array.isArray(sold_skus) && sold_skus.length > 0 ? sold_skus.length : 1;
-      await salesCommandService.recordRetailSaleConversion(
-        targetBranch,
-        Number(invoice_amount),
-        unitsCount,
-        connection,
-        {
-          salesEmployeeId: req.user?.id || session.assigned_employee_id,
-          salesEmployeeName: req.user?.full_name || session.assigned_employee_name,
-          invoiceNumber: invoice_number,
-          brandName: brandName
-        }
-      );
-    } catch (pacingErr) {
-      console.error('[Manual Convert] Failed to update HO sales pacing:', pacingErr);
-    }
-
-    await connection.commit();
-    res.json({ success: true, message: 'Walk-in session converted successfully' });
-  } catch (error: any) {
-    await connection.rollback();
-    res.status(500).json({ success: false, message: 'Failed to link conversion', error: error.message });
-  } finally {
-    connection.release();
-  }
+export const manualLinkConversion = async (_req: AuthRequest, res: Response) => {
+  return res.status(410).json({
+    success: false,
+    code: 'MANUAL_CONVERSION_RETIRED',
+    message: 'Manual floor conversion is retired. Complete checkout at POS so SKU, Serial/IMEI, Inventory Stock Qty, and Walk-In conversion stay automatically synchronized.'
+  });
 };
 
 export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
@@ -453,12 +349,25 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
              TIMESTAMPDIFF(MINUTE, s.entered_at, COALESCE(s.exited_at, NOW())) as dwell_minutes,
              TIMESTAMPDIFF(SECOND, s.entered_at, COALESCE(s.exited_at, NOW())) as dwell_seconds,
              c.invoice_number,
+             COALESCE(c.pos_transaction_id, pt.transaction_id) as pos_transaction_id,
              c.invoice_amount,
              c.payment_method,
              c.sold_skus,
+             c.product_sku,
+             c.serial_number,
+             c.brand_name as converted_brand_name,
+             CASE WHEN pt.transaction_id IS NOT NULL THEN 1 ELSE 0 END as has_pos_invoice,
              t.category as lost_reason_category,
              t.label as lost_reason_label,
-             lo.requested_sku as intent_sku_name,
+             COALESCE(NULLIF(hpr.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
+             COALESCE(NULLIF(s.requested_product_name, ''), lo.requested_sku, hpr.product_name) as intent_sku_name,
+             hpr.id as ho_discount_ticket_id,
+             hpr.ticket_number as ho_ticket_number,
+             hpr.status as ho_ticket_status,
+             hpr.product_sku as ho_product_sku,
+             hpr.product_name as ho_product_name,
+             hpr.approved_discount as ho_approved_discount,
+             hpr.authorization_code as ho_authorization_code,
              lo.competitor_price,
              lo.notes as lost_notes,
              vip.vip_tier as vip_tier,
@@ -467,7 +376,18 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
       FROM retail_walkin_sessions s
       LEFT JOIN imago_npl_db.npl_branch_vip_clients vip
         ON (s.customer_phone IS NOT NULL AND RIGHT(REPLACE(REPLACE(s.customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(vip.customer_phone, ' ', ''), '+91', ''), 10))
+      LEFT JOIN (
+        SELECT t1.*
+        FROM ho_price_exception_requests t1
+        INNER JOIN (
+          SELECT walkin_session_id, MAX(created_at) as max_created
+          FROM ho_price_exception_requests
+          WHERE walkin_session_id IS NOT NULL
+          GROUP BY walkin_session_id
+        ) t2 ON t1.walkin_session_id = t2.walkin_session_id AND t1.created_at = t2.max_created
+      ) hpr ON s.id = hpr.walkin_session_id
       LEFT JOIN retail_conversions c ON s.id = c.session_id
+      LEFT JOIN imago_pos_db.pos_transactions pt ON (pt.invoice_number = c.invoice_number OR (c.pos_transaction_id IS NOT NULL AND pt.transaction_id = c.pos_transaction_id))
       LEFT JOIN retail_lost_opportunities lo ON s.id = lo.session_id
       LEFT JOIN retail_reason_taxonomies t ON lo.taxonomy_id = t.id
       WHERE 1=1
@@ -502,9 +422,12 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
         s.customer_phone LIKE ? OR 
         s.primary_category_name LIKE ? OR 
         s.assigned_employee_name LIKE ? OR
-        lo.requested_sku LIKE ?
+        lo.requested_sku LIKE ? OR
+        c.invoice_number LIKE ? OR
+        c.product_sku LIKE ? OR
+        c.serial_number LIKE ?
       )`;
-      params.push(q, q, q, q, q, q);
+      params.push(q, q, q, q, q, q, q, q, q);
     }
 
     query += ' ORDER BY s.entered_at DESC LIMIT ? OFFSET ?';
@@ -516,6 +439,7 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
     let countQuery = `
       SELECT COUNT(*) as total
       FROM retail_walkin_sessions s
+      LEFT JOIN retail_conversions c ON s.id = c.session_id
       LEFT JOIN retail_lost_opportunities lo ON s.id = lo.session_id
       WHERE 1=1
     `;
@@ -544,9 +468,12 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
         s.customer_phone LIKE ? OR 
         s.primary_category_name LIKE ? OR 
         s.assigned_employee_name LIKE ? OR
-        lo.requested_sku LIKE ?
+        lo.requested_sku LIKE ? OR
+        c.invoice_number LIKE ? OR
+        c.product_sku LIKE ? OR
+        c.serial_number LIKE ?
       )`;
-      countParams.push(q, q, q, q, q, q);
+      countParams.push(q, q, q, q, q, q, q, q, q);
     }
 
     const [countRows]: any = await pool.query(countQuery, countParams);
@@ -582,12 +509,15 @@ export const lookupCustomer = async (req: AuthRequest, res: Response) => {
     let activeQuery = `
       SELECT s.*,
              TIMESTAMPDIFF(MINUTE, s.entered_at, NOW()) as dwell_minutes,
+             TIMESTAMPDIFF(SECOND, s.entered_at, NOW()) as dwell_seconds,
+             t.id as ho_discount_ticket_id,
              t.ticket_number as ho_ticket_number,
              t.approved_discount as ho_approved_discount,
              t.authorization_code as ho_authorization_code,
              t.status as ho_ticket_status,
              t.product_name as ho_product_name,
-             t.product_sku as ho_product_sku
+             t.product_sku as ho_product_sku,
+             t.mrp as ho_mrp
       FROM retail_walkin_sessions s
       LEFT JOIN (
         SELECT t1.*

@@ -15,6 +15,7 @@ router.get('/pacing', optionalAuthenticateJwt, requireBranchScope('branch_id'), 
 
 // OEM Brand Contracts & Rebates
 router.get('/oem-rebates', optionalAuthenticateJwt, (req, res) => salesCommandController.getOemRebates(req, res));
+router.get('/oem-rebates/sales-details', optionalAuthenticateJwt, (req, res) => salesCommandController.getOemSalesDetails(req, res));
 router.get('/oem-rebates/promoter-productivity', optionalAuthenticateJwt, requireBranchScope('branch_id'), (req, res) => salesCommandController.getPromoterProductivity(req, res));
 router.post('/oem-rebates/contracts', authenticateJwt, requirePermission('oem:contract:manage'), (req, res) => salesCommandController.createOemContract(req, res));
 router.put('/oem-rebates/contracts/:id', authenticateJwt, requirePermission('oem:contract:manage'), (req, res) => salesCommandController.updateOemContract(req, res));
@@ -30,6 +31,8 @@ router.post('/discount-tickets', optionalAuthenticateJwt, (req, res) => salesCom
 router.get('/discount-tickets/pending', optionalAuthenticateJwt, requireBranchScope('branch_id'), (req, res) => salesCommandController.getPendingTickets(req, res));
 router.get('/discount-tickets/resolved', optionalAuthenticateJwt, requireBranchScope('branch_id'), (req, res) => salesCommandController.getResolvedTickets(req, res));
 router.get('/discount-tickets/session/:sessionId', optionalAuthenticateJwt, (req, res) => salesCommandController.getTicketBySession(req, res));
+router.get('/discount-tickets/auth-code/:code', optionalAuthenticateJwt, (req, res) => salesCommandController.getTicketByAuthCode(req, res));
+router.get('/discount-tickets/:id', optionalAuthenticateJwt, (req, res) => salesCommandController.getTicketByIdEndpoint(req, res));
 router.patch('/discount-tickets/:id/decide', authenticateJwt, requirePermission('deal:exception:decide'), (req, res) => salesCommandController.decideTicket(req, res));
 router.post('/discount-tickets/:id/cancel', authenticateJwt, requirePermission('deal:exception:cancel'), (req, res) => salesCommandController.cancelTicket(req, res));
 router.patch('/discount-tickets/:id/cancel', authenticateJwt, requirePermission('deal:exception:cancel'), (req, res) => salesCommandController.cancelTicket(req, res));

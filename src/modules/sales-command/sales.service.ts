@@ -233,6 +233,8 @@ export interface BranchSpiffLeaderboardEntryDTO {
 export interface CreateDiscountTicketDTO {
   walkin_session_id?: string;
   branch_id: string;
+  terminal_id?: string;
+  source?: string;
   cashier_user_id?: string;
   cashier_name?: string;
   customer_phone: string;
@@ -1103,6 +1105,179 @@ export class SalesCommandService {
   /**
    * Fetch OEM Brand contracts & live aggregated rebate telemetry powered 100% by real DB POs & showroom conversions
    */
+  /**
+   * Verified POS Sales Line-Item Drill-Down for OEM Brand Contracts & Promoters
+   */
+  async getOemSalesDetails(params: {
+    brandId?: string;
+    brandName?: string;
+    fiscalQuarter?: string;
+    year?: number;
+    month?: number;
+    employeeId?: string;
+    branchId?: string;
+  }): Promise<any> {
+    let startDate: string;
+    let endDate: string;
+    let periodLabel: string;
+
+    if (params.year && params.month) {
+      const y = Number(params.year);
+      const m = Number(params.month);
+      const lastDay = new Date(y, m, 0).getDate();
+      startDate = `${y}-${String(m).padStart(2, '0')}-01 00:00:00`;
+      endDate = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')} 23:59:59`;
+      periodLabel = new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'short', year: 'numeric' });
+    } else {
+      const q = params.fiscalQuarter || '2026-Q4';
+      const bounds = this.parseFiscalQuarterBounds(q);
+      startDate = bounds.startDate;
+      endDate = bounds.endDate;
+      periodLabel = q;
+    }
+
+    // Resolve brand name if only brandId was passed
+    let targetBrandName = params.brandName || '';
+    if (!targetBrandName && params.brandId) {
+      const [bRows]: any = await pool.query(
+        `SELECT name FROM retail_brand_master WHERE id = ? LIMIT 1`,
+        [params.brandId]
+      );
+      if (bRows[0]?.name) targetBrandName = bRows[0].name;
+    }
+    const brandToken = targetBrandName.trim().split(/\s+/)[0].toLowerCase();
+
+    // Resolve target employee aliases if employeeId was passed
+    let targetEmp: any = null;
+    if (params.employeeId) {
+      const [eRows]: any = await pool.query(
+        `SELECT e.id, e.user_id, e.employee_code, COALESCE(u.full_name, e.employee_code) AS full_name
+         FROM imago_hr_db.hr_employees e
+         LEFT JOIN imago_iam_db.users u ON u.id = e.user_id
+         WHERE e.id = ? OR e.user_id = ? OR e.employee_code = ?
+         LIMIT 1`,
+        [params.employeeId, params.employeeId, params.employeeId]
+      );
+      targetEmp = eRows[0] || { id: params.employeeId, user_id: params.employeeId, employee_code: params.employeeId, full_name: '' };
+    }
+
+    const [rawRows]: any = await pool.query(
+      `SELECT
+         t.transaction_id,
+         t.transaction_number,
+         t.invoice_number,
+         t.created_at AS invoiced_at,
+         t.branch_id AS branch_code,
+         COALESCE(br.name, t.branch_id) AS branch_name,
+         t.customer_name,
+         t.customer_phone,
+         t.net_payable AS invoice_total,
+         COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id, t.cashier_user_id) AS rep_id,
+         COALESCE(u.full_name, rc.sales_employee_name, emp.employee_code, t.sales_executive_id, 'Store Associate') AS promoter_name,
+         emp.employee_code AS promoter_code,
+         ti.item_id,
+         ti.sku_code,
+         ti.product_name,
+         ti.scanned_serial_or_imei AS serial_or_imei,
+         ti.tracking_type,
+         ti.quantity,
+         (ti.unit_price_excl_tax * ti.quantity) AS taxable_value,
+         (ti.cgst_amount + ti.sgst_amount + ti.igst_amount) AS gst_amount,
+         ti.line_total,
+         COALESCE(sku.brand_name, rc.brand_name, '') AS resolved_brand_name,
+         rc.brand_id AS conversion_brand_id,
+         si.status AS inventory_status,
+         ws.session_number AS walkin_session_number
+       FROM imago_pos_db.pos_transactions t
+       JOIN imago_pos_db.pos_transaction_items ti ON ti.transaction_id = t.transaction_id
+       LEFT JOIN imago_inventory_db.inv_catalog_skus sku ON (sku.sku_code = ti.sku_code OR sku.sku_id = ti.sku_id)
+       LEFT JOIN imago_inventory_db.inv_serialized_items si
+         ON (ti.scanned_serial_or_imei IS NOT NULL AND ti.scanned_serial_or_imei != ''
+             AND (si.imei_1 = ti.scanned_serial_or_imei OR si.serial_no = ti.scanned_serial_or_imei))
+       LEFT JOIN retail_conversions rc ON (rc.pos_transaction_id = t.transaction_id OR rc.invoice_number = t.invoice_number)
+       LEFT JOIN retail_walkin_sessions ws ON ws.id = COALESCE(t.footfall_session_id, rc.session_id)
+       LEFT JOIN imago_org_db.branches br ON (br.code = t.branch_id OR br.id = t.branch_id)
+       LEFT JOIN imago_hr_db.hr_employees emp
+         ON (emp.id = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id)
+             OR emp.user_id = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id)
+             OR emp.employee_code = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id))
+       LEFT JOIN imago_iam_db.users u ON (u.id = emp.user_id OR u.id = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id))
+       WHERE t.transaction_type = 'SALE'
+         AND t.transaction_status = 'COMPLETED'
+         AND t.created_at BETWEEN ? AND ?
+         AND COALESCE(ti.sku_code, '') NOT LIKE 'SRV-%'
+         AND COALESCE(ti.sku_code, '') NOT LIKE 'PART-%'
+       ORDER BY t.created_at DESC`,
+      [startDate, endDate]
+    );
+
+    const matchesBrand = (r: any) => {
+      if (!params.brandId && !brandToken) return true;
+      if (params.brandId && r.conversion_brand_id && r.conversion_brand_id === params.brandId) return true;
+      const hay = `${r.resolved_brand_name || ''} ${r.product_name || ''} ${r.sku_code || ''}`.toLowerCase();
+      if (brandToken && hay.includes(brandToken)) return true;
+      if (brandToken === 'apple' && (hay.includes('sku-aapl') || hay.includes('iphone') || hay.includes('macbook') || hay.includes('ipad'))) return true;
+      if (brandToken === 'samsung' && (hay.includes('sku-sams') || hay.includes('galaxy'))) return true;
+      if (brandToken === 'oneplus' && (hay.includes('sku-onep') || hay.includes('sku-1pl') || hay.includes('sku-op') || hay.includes('nord'))) return true;
+      return false;
+    };
+
+    const matchesRep = (r: any) => {
+      if (!targetEmp) return true;
+      const rep = String(r.rep_id || '').trim();
+      const repLower = rep.toLowerCase();
+      if (!rep) return false;
+      if (targetEmp.id && rep === targetEmp.id) return true;
+      if (targetEmp.user_id && rep === targetEmp.user_id) return true;
+      if (targetEmp.employee_code && repLower === String(targetEmp.employee_code).toLowerCase()) return true;
+      const empDigits = String(targetEmp.employee_code || '').match(/(\d{2,4})$/);
+      const repDigits = rep.match(/(?:^|-)0*(\d{2,4})$/);
+      if (empDigits && repDigits && Number(empDigits[1]) === Number(repDigits[1])) return true;
+      return false;
+    };
+
+    const seenItemIds = new Set<string>();
+    const filtered = (rawRows || []).filter((r: any) => {
+      if (r.item_id && seenItemIds.has(r.item_id)) return false;
+      if (!matchesBrand(r)) return false;
+      if (!matchesRep(r)) return false;
+      if (params.branchId && params.branchId !== 'ALL') {
+        const b = String(params.branchId).toUpperCase();
+        if (String(r.branch_code || '').toUpperCase() !== b) return false;
+      }
+      if (r.item_id) seenItemIds.add(r.item_id);
+      return true;
+    });
+
+    const uniqueInvoices = new Set<string>();
+    const uniqueSkus = new Set<string>();
+    let totalUnits = 0;
+    let totalGrossValue = 0;
+    let soldVerifiedCount = 0;
+
+    for (const r of filtered) {
+      uniqueInvoices.add(r.invoice_number);
+      if (r.sku_code) uniqueSkus.add(r.sku_code);
+      totalUnits += Number(r.quantity || 1);
+      totalGrossValue += Number(r.line_total || 0);
+      if (String(r.inventory_status || '').toUpperCase() === 'SOLD') soldVerifiedCount++;
+    }
+
+    return {
+      brandName: targetBrandName || 'All OEM Brands',
+      promoterName: targetEmp?.full_name || null,
+      periodLabel,
+      summary: {
+        totalUnits,
+        totalInvoices: uniqueInvoices.size,
+        totalGrossValue: Math.round(totalGrossValue * 100) / 100,
+        uniqueSkus: uniqueSkus.size,
+        soldVerifiedCount
+      },
+      rows: filtered
+    };
+  }
+
   async getOemRebatesDashboard(fiscalQuarter: string = '2026-Q4'): Promise<any> {
     const { startDate, endDate, elapsedQuarterPct } = this.parseFiscalQuarterBounds(fiscalQuarter);
 
@@ -1894,17 +2069,31 @@ export class SalesCommandService {
   }
 
   /**
-   * Create a new remote price exception ticket strictly linked to an active Retail Walk-in Session (<60s SLA)
+   * Create a new remote price exception ticket from Walk-In Floor OR POS Cashier Terminal (<60s SLA)
    */
   async createDiscountTicket(data: CreateDiscountTicketDTO): Promise<DiscountTicketDTO> {
     const id = uuidv4();
     const ticketNumber = `DSC-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    // Strict Walk-in Session Referential Binding:
+    // Resolve branch UUID & Name (supports UUID or branch code e.g. BR-SH-INDIRA)
+    let resolvedBranchId = data.branch_id;
+    let resolvedBranchName = 'Retail Showroom';
+    if (data.branch_id && data.branch_id !== 'ALL') {
+      const [bRows]: any = await pool.query(
+        `SELECT id, name FROM imago_org_db.branches WHERE id = ? OR UPPER(code) = UPPER(?) LIMIT 1`,
+        [data.branch_id, data.branch_id]
+      );
+      if (bRows[0]) {
+        resolvedBranchId = bRows[0].id;
+        resolvedBranchName = bRows[0].name || resolvedBranchName;
+      }
+    }
+
+    // Bind active Walk-In Session via explicit session ID or normalized 10-digit customer mobile
     let targetWalkin: any = null;
     if (data.walkin_session_id) {
       const [wRows]: any = await pool.query(
-        `SELECT * FROM retail_walkin_sessions WHERE id = ?`,
+        `SELECT * FROM retail_walkin_sessions WHERE id = ? LIMIT 1`,
         [data.walkin_session_id]
       );
       if (wRows && wRows.length > 0) {
@@ -1912,46 +2101,41 @@ export class SalesCommandService {
       }
     }
 
-    if (!targetWalkin && data.branch_id) {
-      const [candidates]: any = await pool.query(
-        `SELECT * FROM retail_walkin_sessions 
-         WHERE branch_id = ? AND status IN ('ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED')
+    const cleanPhone10 = String(data.customer_phone || '').replace(/\D/g, '').slice(-10);
+    if (!targetWalkin && cleanPhone10.length === 10) {
+      const [phoneRows]: any = await pool.query(
+        `SELECT * FROM retail_walkin_sessions
+         WHERE (branch_id = ? OR ? = 'ALL')
+           AND RIGHT(REPLACE(REPLACE(COALESCE(customer_phone, ''), ' ', ''), '+91', ''), 10) = ?
+           AND status IN ('ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED')
          ORDER BY entered_at DESC LIMIT 1`,
-        [data.branch_id]
+        [resolvedBranchId, data.branch_id || 'ALL', cleanPhone10]
       );
-      if (candidates && candidates.length > 0) {
-        targetWalkin = candidates[0];
+      if (phoneRows && phoneRows.length > 0) {
+        targetWalkin = phoneRows[0];
       }
     }
 
-    if (!targetWalkin) {
-      const [candidates]: any = await pool.query(
-        `SELECT * FROM retail_walkin_sessions 
-         WHERE status IN ('ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED')
-         ORDER BY entered_at DESC LIMIT 1`
+    const isPosOriginated = String(data.source || '').toUpperCase() === 'POS' || Boolean(data.terminal_id);
+    if (!targetWalkin && !isPosOriginated) {
+      throw new Error(`Cannot submit price concession: Select a valid walk-in session or provide POS terminal context.`);
+    }
+
+    const effectiveBranchId = targetWalkin?.branch_id || resolvedBranchId;
+    if (effectiveBranchId && (!resolvedBranchName || resolvedBranchName === 'Retail Showroom')) {
+      const [bRows]: any = await pool.query(
+        `SELECT name FROM imago_org_db.branches WHERE id = ? LIMIT 1`,
+        [effectiveBranchId]
       );
-      if (candidates && candidates.length > 0) {
-        targetWalkin = candidates[0];
-      }
+      if (bRows[0]?.name) resolvedBranchName = bRows[0].name;
     }
 
-    if (!targetWalkin) {
-      throw new Error(`Cannot submit price concession: No active walk-in session found on showroom floor.`);
-    }
-
-    const effectiveBranchId = targetWalkin.branch_id || data.branch_id;
-    const effectiveWalkinId = targetWalkin.id;
-    const effectiveCustomerName = targetWalkin.customer_name || data.customer_name || 'Walk-In Customer';
-    const effectiveCustomerPhone = targetWalkin.customer_phone || data.customer_phone || '';
-    const effectiveCashierName = targetWalkin.assigned_employee_name || data.cashier_name || 'Floor Sales Consultant';
-    const effectiveTerminalId = `TERMINAL-${targetWalkin.session_number}`;
-
-    // Resolve branch name
-    const [bRows]: any = await pool.query(
-      `SELECT name FROM imago_org_db.branches WHERE id = ?`,
-      [effectiveBranchId]
-    );
-    const branchName = bRows[0]?.name || 'Retail Showroom';
+    const effectiveWalkinId = targetWalkin?.id || null;
+    const effectiveCustomerName = targetWalkin?.customer_name || data.customer_name || 'Walk-In Customer';
+    const effectiveCustomerPhone = targetWalkin?.customer_phone || data.customer_phone || '';
+    const effectiveCashierName = data.cashier_name || targetWalkin?.assigned_employee_name || 'Floor Sales Consultant';
+    const effectiveTerminalId = data.terminal_id || (targetWalkin ? `TERMINAL-${targetWalkin.session_number}` : 'POS-TERMINAL');
+    const branchName = resolvedBranchName;
 
     const mrp = Number(data.mrp) || 0;
     const requestedDiscount = Number(data.requested_discount) || 0;
@@ -1960,6 +2144,21 @@ export class SalesCommandService {
 
     // 60-second SLA
     const expiresAt = new Date(Date.now() + 60 * 1000);
+
+    let resolvedProductSku = (data.product_sku || '').trim();
+    if (!resolvedProductSku || resolvedProductSku === 'FLAGSHIP-DEVICE' || resolvedProductSku === 'FLAGSHIP-SKU') {
+      const [skuRows]: any = await pool.query(
+        `SELECT sku_code FROM imago_inventory_db.inv_catalog_skus
+         WHERE LOWER(model_name) = LOWER(?) OR LOWER(model_name) LIKE CONCAT('%', LOWER(?), '%')
+         LIMIT 1`,
+        [data.product_name, data.product_name]
+      );
+      if (skuRows?.[0]?.sku_code) {
+        resolvedProductSku = skuRows[0].sku_code;
+      } else {
+        resolvedProductSku = resolvedProductSku || 'FLAGSHIP-DEVICE';
+      }
+    }
 
     await pool.query(
       `INSERT INTO ho_price_exception_requests (
@@ -1979,7 +2178,7 @@ export class SalesCommandService {
         effectiveCashierName,
         effectiveCustomerPhone,
         effectiveCustomerName,
-        data.product_sku || 'FLAGSHIP-DEVICE',
+        resolvedProductSku,
         data.product_name,
         mrp,
         landedCost,
@@ -1990,11 +2189,27 @@ export class SalesCommandService {
       ]
     );
 
-    // Synchronize live shop floor walk-in status to PENDING_SALES_COMMAND
-    await pool.query(
-      `UPDATE retail_walkin_sessions SET status = 'PENDING_SALES_COMMAND' WHERE id = ?`,
-      [effectiveWalkinId]
-    );
+    // Synchronize live shop floor walk-in status & product intent when linked to a walk-in
+    if (effectiveWalkinId) {
+      let matchedProdId: string | null = null;
+      try {
+        const [rpm]: any = await pool.query(
+          `SELECT id FROM retail_product_master WHERE sku_code = ? OR LOWER(model_name) = LOWER(?) LIMIT 1`,
+          [resolvedProductSku, data.product_name]
+        );
+        matchedProdId = rpm?.[0]?.id || null;
+      } catch {
+        // Non-fatal fallback
+      }
+      await pool.query(
+        `UPDATE retail_walkin_sessions
+         SET status = 'PENDING_SALES_COMMAND',
+             requested_product_id = COALESCE(?, requested_product_id),
+             requested_product_name = COALESCE(NULLIF(?, ''), requested_product_name)
+         WHERE id = ?`,
+        [matchedProdId, data.product_name, effectiveWalkinId]
+      );
+    }
 
     return this.getTicketById(id);
   }
@@ -2022,6 +2237,22 @@ export class SalesCommandService {
        WHERE walkin_session_id = ? 
        ORDER BY created_at DESC LIMIT 1`,
       [sessionId]
+    );
+    if (!rows || rows.length === 0) return null;
+    return this.formatTicketDTO(rows[0]);
+  }
+
+  /**
+   * Verify and fetch a HO Discount Authorization Code (APP-xxxx-HO / CTR-xxxx-HO) for POS billing
+   */
+  async getTicketByAuthCode(authCode: string): Promise<DiscountTicketDTO | null> {
+    const cleanCode = String(authCode || '').trim().toUpperCase();
+    if (!cleanCode) return null;
+    const [rows]: any = await pool.query(
+      `SELECT * FROM ho_price_exception_requests
+       WHERE UPPER(authorization_code) = ? OR UPPER(ticket_number) = ?
+       ORDER BY created_at DESC LIMIT 1`,
+      [cleanCode, cleanCode]
     );
     if (!rows || rows.length === 0) return null;
     return this.formatTicketDTO(rows[0]);
