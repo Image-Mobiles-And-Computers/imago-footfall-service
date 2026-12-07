@@ -1501,9 +1501,10 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
       .sort((a, b) => b.count - a.count || b.avg_sec - a.avg_sec);
 
     // Top SLA outliers (sessions with slowest entry->assign, accept, or total dwell)
+    const outlierLimit = Math.min(500, Math.max(15, parseInt(String(req.query.outlier_limit || '200'), 10) || 200));
     const outliers = [...sessionRows]
       .sort((a: any, b: any) => (Number(b.total_sec) || 0) - (Number(a.total_sec) || 0))
-      .slice(0, 15)
+      .slice(0, outlierLimit)
       .map((r: any) => ({
         id: r.id,
         session_number: r.session_number,
@@ -1524,6 +1525,7 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
       data: {
         summary: {
           total_sessions: sessionRows.length,
+          outliers_total_count: sessionRows.length,
           converted_count: overallConverted.length,
           lost_count: overallLost.length,
           entry_to_assign_avg_sec: overallEntryAssign,
