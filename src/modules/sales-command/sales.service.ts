@@ -1,5 +1,6 @@
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
+import { emitFinanceEvent } from '@image-mobiles-and-computers/event-bus';
 
 export interface BranchTargetDTO {
   id?: string;
@@ -3066,6 +3067,14 @@ export class SalesCommandService {
             });
 
             console.log(`[SalesCommandService] 🎯 Accrued Spiff: ₹${earned} for ${empName} on invoice #${data.invoiceNumber} (Campaign: ${camp.campaign_title})`);
+
+            emitFinanceEvent({
+              idempotencyKey: `LIVE:HO_INCENTIVE_SPIFF:${ledgerId}`,
+              sourceService: 'imago-footfall-service',
+              sourceEntityType: 'HO_INCENTIVE_SPIFF',
+              sourceEntityId: ledgerId,
+              eventType: 'HO_SPIFF_EARNED'
+            });
           }
         } catch (dupErr: any) {
           if (dupErr.code === 'ER_DUP_ENTRY') {

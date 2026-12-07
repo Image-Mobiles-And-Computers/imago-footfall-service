@@ -22,12 +22,17 @@ export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
       primary_category_id,
       primary_category_name,
       requested_brand_id,
+      requested_sku_code,
+      requested_product_sku,
+      requested_product_name,
       assigned_employee_id,
       assigned_employee_name,
       routing_type = 'ROUND_ROBIN',
       is_service_inquiry = false,
       ho_questionnaire_answers
     } = req.body;
+    const skuCodeVal = (requested_sku_code || requested_product_sku || '').trim() || null;
+    const skuNameVal = (requested_product_name || '').trim() || null;
 
     const { targetBranchId } = await resolveBranchScope(req, branch_id);
     if (!targetBranchId) {
@@ -152,9 +157,10 @@ export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
     await connection.query(`
       INSERT INTO retail_walkin_sessions (
         id, branch_id, session_number, customer_phone, customer_name, customer_type,
-        primary_category_id, primary_category_name, assigned_employee_id, assigned_employee_name,
-        greeter_employee_id, status, entered_at, engaged_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
+        primary_category_id, primary_category_name, requested_sku_code, requested_product_name,
+        assigned_employee_id, assigned_employee_name,
+        greeter_employee_id, status, entered_at, engaged_at, stage_changed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, NOW())
     `, [
       sessionId,
       targetBranchId,
@@ -164,6 +170,8 @@ export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
       customerType,
       primary_category_id || null,
       primary_category_name || null,
+      skuCodeVal,
+      skuNameVal,
       assigned_employee_id || null,
       assigned_employee_name || null,
       req.user?.id || null,

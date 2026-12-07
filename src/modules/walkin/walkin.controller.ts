@@ -15,8 +15,13 @@ export const createWalkIn = async (req: AuthRequest, res: Response) => {
       primary_category_id,
       primary_category_name,
       assigned_employee_id,
-      assigned_employee_name
+      assigned_employee_name,
+      requested_sku_code,
+      requested_product_sku,
+      requested_product_name
     } = req.body;
+    const skuCodeVal = (requested_sku_code || requested_product_sku || '').trim() || null;
+    const skuNameVal = (requested_product_name || '').trim() || null;
 
     const { targetBranchId } = await resolveBranchScope(req, branch_id);
     if (!targetBranchId) {
@@ -83,9 +88,10 @@ export const createWalkIn = async (req: AuthRequest, res: Response) => {
     await connection.query(
       `INSERT INTO retail_walkin_sessions (
         id, branch_id, session_number, customer_phone, customer_name, customer_type,
-        primary_category_id, primary_category_name, assigned_employee_id, assigned_employee_name,
-        greeter_employee_id, status, entered_at, engaged_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)`,
+        primary_category_id, primary_category_name, requested_sku_code, requested_product_name,
+        assigned_employee_id, assigned_employee_name,
+        greeter_employee_id, status, entered_at, engaged_at, stage_changed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, NOW())`,
       [
         sessionId,
         targetBranchId,
@@ -95,6 +101,8 @@ export const createWalkIn = async (req: AuthRequest, res: Response) => {
         customerType,
         primary_category_id || null,
         primary_category_name || null,
+        skuCodeVal,
+        skuNameVal,
         assigned_employee_id || null,
         assigned_employee_name || null,
         req.user?.id || null,
@@ -136,6 +144,15 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
       SELECT s.*,
              TIMESTAMPDIFF(MINUTE, s.entered_at, NOW()) as dwell_minutes,
              TIMESTAMPDIFF(SECOND, s.entered_at, NOW()) as dwell_seconds,
+             TIMESTAMPDIFF(SECOND, s.entered_at, NOW()) as total_elapsed_seconds,
+             TIMESTAMPDIFF(SECOND, COALESCE(
+               CASE
+                 WHEN s.status = 'CHECKOUT_INITIATED' THEN COALESCE(s.checkout_initiated_at, s.stage_changed_at)
+                 WHEN t.status = 'PENDING' OR s.status = 'PENDING_SALES_COMMAND' THEN COALESCE(t.created_at, s.stage_changed_at)
+                 ELSE COALESCE(s.stage_changed_at, s.accepted_at, s.engaged_at, s.entered_at)
+               END,
+               s.entered_at
+             ), NOW()) as stage_elapsed_seconds,
              CASE 
                WHEN s.status = 'ENTERED' AND TIMESTAMPDIFF(MINUTE, s.entered_at, NOW()) >= 5 THEN TRUE 
                ELSE FALSE 
@@ -150,8 +167,8 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
              t.product_sku as ho_product_sku,
              t.mrp as ho_mrp,
              t.discount_reason as ho_discount_reason,
-             COALESCE(NULLIF(t.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
-             COALESCE(NULLIF(t.product_name, ''), NULLIF(s.requested_product_name, '')) as intent_sku_name,
+             COALESCE(NULLIF(s.requested_sku_code, ''), NULLIF(t.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
+             COALESCE(NULLIF(s.requested_product_name, ''), NULLIF(t.product_name, '')) as intent_sku_name,
              GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), t.expires_at)) as ho_sla_remaining_seconds,
              vip.vip_tier as vip_tier,
              vip.loyalty_points_balance as loyalty_points_balance,
@@ -217,7 +234,13 @@ export const reassignWalkIn = async (req: AuthRequest, res: Response) => {
        SET assigned_employee_id = ?,
            assigned_employee_name = ?,
            status = ?,
-           engaged_at = COALESCE(engaged_at, NOW())
+           engaged_at = COALESCE(engaged_at, NOW()),
+           accepted_at = NULL,
+           accepted_by_employee_id = NULL,
+           rejected_at = NULL,
+           rejected_by_employee_id = NULL,
+           rejection_reason = NULL,
+           stage_changed_at = NOW()
        WHERE id = ?`,
       [assigned_employee_id, assigned_employee_name || 'Staff Associate', nextStatus, id]
     );
@@ -233,6 +256,267 @@ export const reassignWalkIn = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     await connection.rollback();
     res.status(500).json({ success: false, message: 'Failed to reassign session', error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const acceptWalkIn = async (req: AuthRequest, res: Response) => {
+  const connection = await pool.getConnection();
+  try {
+    const { id } = req.params;
+    await connection.beginTransaction();
+
+    const [sessionRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    if (!sessionRows[0]) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: 'Session not found' });
+    }
+
+    const session = sessionRows[0];
+    if (!isGlobalUser(req) && req.user?.branch_id && session.branch_id !== req.user.branch_id) {
+      await connection.rollback();
+      return res.status(403).json({ success: false, message: 'Forbidden: Cannot accept walk-in session from another branch' });
+    }
+
+    if (!session.assigned_employee_id) {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: 'Assign a sales associate before accepting.' });
+    }
+
+    const acceptorId = req.body?.accepted_by_employee_id || req.user?.id || session.assigned_employee_id;
+    const prevStatus = session.status;
+    const nextStatus = prevStatus === 'ENTERED' ? 'ENGAGED' : prevStatus;
+
+    await connection.query(
+      `UPDATE retail_walkin_sessions
+       SET status = ?,
+           engaged_at = COALESCE(engaged_at, NOW()),
+           accepted_at = COALESCE(accepted_at, NOW()),
+           accepted_by_employee_id = COALESCE(accepted_by_employee_id, ?),
+           rejected_at = NULL,
+           rejected_by_employee_id = NULL,
+           rejection_reason = NULL,
+           stage_changed_at = NOW()
+       WHERE id = ?`,
+      [nextStatus, acceptorId, id]
+    );
+
+    await connection.query(
+      `INSERT INTO retail_session_timeline (id, session_id, from_status, to_status, triggered_by_user_id, notes)
+       VALUES (UUID(), ?, ?, ?, ?, ?)`,
+      [id, prevStatus, nextStatus, req.user?.id || acceptorId || null, `${session.assigned_employee_name || 'Salesperson'} accepted customer assignment`]
+    );
+
+    await connection.commit();
+    const [updatedRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    res.json({ success: true, message: 'Walk-in accepted by assigned salesperson', data: updatedRows[0] });
+  } catch (error: any) {
+    await connection.rollback();
+    res.status(500).json({ success: false, message: 'Failed to accept walk-in session', error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const unassignWalkIn = async (req: AuthRequest, res: Response) => {
+  const connection = await pool.getConnection();
+  try {
+    const { id } = req.params;
+    await connection.beginTransaction();
+
+    const [sessionRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    if (!sessionRows[0]) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: 'Session not found' });
+    }
+
+    const session = sessionRows[0];
+    if (!isGlobalUser(req) && req.user?.branch_id && session.branch_id !== req.user.branch_id) {
+      await connection.rollback();
+      return res.status(403).json({ success: false, message: 'Forbidden: Cannot unassign walk-in session from another branch' });
+    }
+
+    const prevStatus = session.status;
+    const nextStatus = ['CONVERTED', 'LOST', 'SERVICE_ONLY'].includes(prevStatus) ? prevStatus : 'ENTERED';
+
+    await connection.query(
+      `UPDATE retail_walkin_sessions
+       SET assigned_employee_id = NULL,
+           assigned_employee_name = NULL,
+           accepted_at = NULL,
+           accepted_by_employee_id = NULL,
+           status = ?,
+           stage_changed_at = NOW()
+       WHERE id = ?`,
+      [nextStatus, id]
+    );
+
+    await connection.query(
+      `INSERT INTO retail_session_timeline (id, session_id, from_status, to_status, triggered_by_user_id, notes)
+       VALUES (UUID(), ?, ?, ?, ?, ?)`,
+      [id, prevStatus, nextStatus, req.user?.id || null, `Assignment removed (was ${session.assigned_employee_name || 'Staff'}) — returned to Waiting Queue`]
+    );
+
+    await connection.commit();
+    const [updatedRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    res.json({ success: true, message: 'Salesperson assignment removed', data: updatedRows[0] });
+  } catch (error: any) {
+    await connection.rollback();
+    res.status(500).json({ success: false, message: 'Failed to remove assignment', error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const rejectWalkIn = async (req: AuthRequest, res: Response) => {
+  const connection = await pool.getConnection();
+  try {
+    const { id } = req.params;
+    const reasonText = String(req.body?.reason || '').trim() || 'Declined by assigned associate';
+    await connection.beginTransaction();
+
+    const [sessionRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    if (!sessionRows[0]) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: 'Session not found' });
+    }
+
+    const session = sessionRows[0];
+    if (!isGlobalUser(req) && req.user?.branch_id && session.branch_id !== req.user.branch_id) {
+      await connection.rollback();
+      return res.status(403).json({ success: false, message: 'Forbidden: Cannot reject walk-in session from another branch' });
+    }
+
+    if (!session.assigned_employee_id) {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: 'No assigned associate on this walk-in.' });
+    }
+
+    const rejectorId = req.body?.rejected_by_employee_id || session.assigned_employee_id || req.user?.id || null;
+    const prevEmpName = session.assigned_employee_name || 'Salesperson';
+    const prevStatus = session.status;
+    const nextStatus = ['CONVERTED', 'LOST', 'SERVICE_ONLY'].includes(prevStatus) ? prevStatus : 'ENTERED';
+
+    await connection.query(
+      `UPDATE retail_walkin_sessions
+       SET assigned_employee_id = NULL,
+           assigned_employee_name = NULL,
+           accepted_at = NULL,
+           accepted_by_employee_id = NULL,
+           rejected_at = NOW(),
+           rejected_by_employee_id = ?,
+           rejection_reason = ?,
+           status = ?,
+           stage_changed_at = NOW()
+       WHERE id = ?`,
+      [rejectorId, reasonText.slice(0, 255), nextStatus, id]
+    );
+
+    await connection.query(
+      `INSERT INTO retail_session_timeline (id, session_id, from_status, to_status, triggered_by_user_id, notes)
+       VALUES (UUID(), ?, ?, ?, ?, ?)`,
+      [id, prevStatus, nextStatus, req.user?.id || rejectorId || null, `${prevEmpName} rejected assignment: ${reasonText}`.slice(0, 255)]
+    );
+
+    await connection.commit();
+    const [updatedRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    res.json({ success: true, message: 'Walk-in assignment rejected and returned to queue', data: updatedRows[0] });
+  } catch (error: any) {
+    await connection.rollback();
+    res.status(500).json({ success: false, message: 'Failed to reject walk-in assignment', error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const updateWalkInSku = async (req: AuthRequest, res: Response) => {
+  const connection = await pool.getConnection();
+  try {
+    const { id } = req.params;
+    const rawSku = req.body?.sku_code ?? req.body?.requested_sku_code ?? null;
+    const rawName = req.body?.product_name ?? req.body?.requested_product_name ?? null;
+    const cleanSku = rawSku ? String(rawSku).trim() : null;
+    const cleanName = rawName ? String(rawName).trim() : null;
+
+    await connection.beginTransaction();
+    const [sessionRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    if (!sessionRows[0]) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: 'Session not found' });
+    }
+
+    const session = sessionRows[0];
+    if (!isGlobalUser(req) && req.user?.branch_id && session.branch_id !== req.user.branch_id) {
+      await connection.rollback();
+      return res.status(403).json({ success: false, message: 'Forbidden: Cannot modify session from another branch' });
+    }
+
+    await connection.query(
+      `UPDATE retail_walkin_sessions
+       SET requested_sku_code = ?,
+           requested_product_name = ?
+       WHERE id = ?`,
+      [cleanSku, cleanName, id]
+    );
+
+    await connection.query(
+      `INSERT INTO retail_session_timeline (id, session_id, from_status, to_status, triggered_by_user_id, notes)
+       VALUES (UUID(), ?, ?, ?, ?, ?)`,
+      [
+        id,
+        session.status,
+        session.status,
+        req.user?.id || null,
+        cleanSku ? `Tagged direct POS SKU: ${cleanSku} (${cleanName || ''})` : 'Cleared tagged POS SKU'
+      ]
+    );
+
+    await connection.commit();
+    const [updatedRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    res.json({ success: true, message: cleanSku ? 'Target SKU tagged for POS auto-pick' : 'Tagged SKU cleared', data: updatedRows[0] });
+  } catch (error: any) {
+    await connection.rollback();
+    res.status(500).json({ success: false, message: 'Failed to update session SKU', error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const markCheckoutInitiated = async (req: AuthRequest, res: Response) => {
+  const connection = await pool.getConnection();
+  try {
+    const { id } = req.params;
+    await connection.beginTransaction();
+    const [sessionRows]: any = await connection.query('SELECT * FROM retail_walkin_sessions WHERE id = ?', [id]);
+    if (!sessionRows[0]) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: 'Session not found' });
+    }
+
+    const prevStatus = sessionRows[0].status;
+    await connection.query(
+      `UPDATE retail_walkin_sessions
+       SET status = CASE WHEN status IN ('CONVERTED','LOST','SERVICE_ONLY') THEN status ELSE 'CHECKOUT_INITIATED' END,
+           checkout_initiated_at = COALESCE(checkout_initiated_at, NOW()),
+           stage_changed_at = CASE WHEN status = 'CHECKOUT_INITIATED' THEN stage_changed_at ELSE NOW() END
+       WHERE id = ?`,
+      [id]
+    );
+
+    if (prevStatus !== 'CHECKOUT_INITIATED') {
+      await connection.query(
+        `INSERT INTO retail_session_timeline (id, session_id, from_status, to_status, triggered_by_user_id, notes)
+         VALUES (UUID(), ?, ?, 'CHECKOUT_INITIATED', ?, 'Sent session to POS Billing Counter')`,
+        [id, prevStatus, req.user?.id || null]
+      );
+    }
+
+    await connection.commit();
+    res.json({ success: true, message: 'POS checkout stage started' });
+  } catch (error: any) {
+    await connection.rollback();
+    res.status(500).json({ success: false, message: 'Failed to mark POS checkout', error: error.message });
   } finally {
     connection.release();
   }
@@ -359,7 +643,7 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
              CASE WHEN pt.transaction_id IS NOT NULL THEN 1 ELSE 0 END as has_pos_invoice,
              t.category as lost_reason_category,
              t.label as lost_reason_label,
-             COALESCE(NULLIF(hpr.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
+             COALESCE(NULLIF(s.requested_sku_code, ''), NULLIF(hpr.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
              COALESCE(NULLIF(s.requested_product_name, ''), lo.requested_sku, hpr.product_name) as intent_sku_name,
              hpr.id as ho_discount_ticket_id,
              hpr.ticket_number as ho_ticket_number,
@@ -510,6 +794,8 @@ export const lookupCustomer = async (req: AuthRequest, res: Response) => {
       SELECT s.*,
              TIMESTAMPDIFF(MINUTE, s.entered_at, NOW()) as dwell_minutes,
              TIMESTAMPDIFF(SECOND, s.entered_at, NOW()) as dwell_seconds,
+             COALESCE(NULLIF(s.requested_sku_code, ''), NULLIF(t.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
+             COALESCE(NULLIF(s.requested_product_name, ''), NULLIF(t.product_name, '')) as intent_sku_name,
              t.id as ho_discount_ticket_id,
              t.ticket_number as ho_ticket_number,
              t.approved_discount as ho_approved_discount,

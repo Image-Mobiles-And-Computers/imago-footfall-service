@@ -6,7 +6,8 @@ import {
   getBranchInsights,
   getBranchComparison,
   getSalesAssociatesPerformance,
-  getWalkoutReasonDrillDown
+  getWalkoutReasonDrillDown,
+  getStageDurationAnalytics
 } from './analytics.controller';
 import { authenticateJwt } from '../../middleware/auth';
 
@@ -28,5 +29,8 @@ router.get('/analytics/branch-comparison', authenticateJwt, getBranchComparison)
 
 // Touchpoint F: Store Sales Team Performance & Rep Telemetry (Store Manager)
 router.get('/analytics/sales-associates', authenticateJwt, getSalesAssociatesPerformance);
+
+// Touchpoint G: Branch Stage-to-Stage Time Elapsed & Bottleneck Analytics
+router.get('/analytics/stage-durations', authenticateJwt, getStageDurationAnalytics);
 
 export default router;

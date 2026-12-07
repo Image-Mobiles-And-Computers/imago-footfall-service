@@ -1264,4 +1264,286 @@ export const getWalkoutReasonDrillDown = async (req: AuthRequest, res: Response)
   }
 };
 
+/**
+ * GET /api/footfall/analytics/stage-durations
+ * Computes elapsed time in-between every walk-in status / milestone by branch.
+ */
+export const getStageDurationAnalytics = async (req: AuthRequest, res: Response) => {
+  try {
+    const { branch_id, days = '30', outcome = 'ALL' } = req.query;
+    const { targetBranchId } = await resolveBranchScope(req, branch_id as string);
+
+    const conditions: string[] = ['1=1'];
+    const params: any[] = [];
+
+    if (targetBranchId && targetBranchId !== 'ALL') {
+      conditions.push('(s.branch_id = ? OR b.id = ? OR b.code = ?)');
+      params.push(targetBranchId, targetBranchId, targetBranchId);
+    }
+
+    if (days && String(days).toUpperCase() !== 'ALL') {
+      const daysNum = Math.max(1, parseInt(String(days), 10) || 30);
+      conditions.push('s.entered_at >= DATE_SUB(NOW(), INTERVAL ? DAY)');
+      params.push(daysNum);
+    }
+
+    const cleanOutcome = String(outcome || 'ALL').toUpperCase();
+    if (cleanOutcome === 'CONVERTED') {
+      conditions.push("s.status = 'CONVERTED'");
+    } else if (cleanOutcome === 'LOST') {
+      conditions.push("s.status = 'LOST'");
+    } else if (cleanOutcome === 'ACTIVE') {
+      conditions.push("s.status IN ('ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED')");
+    }
+
+    const whereSql = conditions.join(' AND ');
+
+    const [sessionRows]: any = await pool.query(
+      `SELECT
+         s.id,
+         s.session_number,
+         s.customer_name,
+         s.assigned_employee_name,
+         s.status,
+         s.entered_at,
+         s.engaged_at,
+         s.accepted_at,
+         s.checkout_initiated_at,
+         s.exited_at,
+         COALESCE(b.id, s.branch_id) as branch_id,
+         COALESCE(b.code, s.branch_id) as branch_code,
+         COALESCE(b.name, s.branch_id) as branch_name,
+         COALESCE(b.city, '') as city,
+         CASE WHEN s.entered_at IS NOT NULL AND s.engaged_at IS NOT NULL AND s.engaged_at >= s.entered_at
+              THEN TIMESTAMPDIFF(SECOND, s.entered_at, s.engaged_at) ELSE NULL END as entry_to_assign_sec,
+         CASE WHEN s.engaged_at IS NOT NULL AND s.accepted_at IS NOT NULL AND s.accepted_at >= s.engaged_at
+              THEN TIMESTAMPDIFF(SECOND, s.engaged_at, s.accepted_at) ELSE NULL END as assign_to_accept_sec,
+         CASE WHEN COALESCE(s.accepted_at, s.engaged_at) IS NOT NULL
+               AND COALESCE(s.checkout_initiated_at, s.exited_at) IS NOT NULL
+               AND COALESCE(s.checkout_initiated_at, s.exited_at) >= COALESCE(s.accepted_at, s.engaged_at)
+              THEN TIMESTAMPDIFF(SECOND, COALESCE(s.accepted_at, s.engaged_at), COALESCE(s.checkout_initiated_at, s.exited_at))
+              ELSE NULL END as consult_sec,
+         CASE WHEN s.checkout_initiated_at IS NOT NULL
+               AND COALESCE(s.exited_at, CASE WHEN s.status = 'CONVERTED' THEN s.updated_at ELSE NULL END) IS NOT NULL
+               AND COALESCE(s.exited_at, s.updated_at) >= s.checkout_initiated_at
+              THEN TIMESTAMPDIFF(SECOND, s.checkout_initiated_at, COALESCE(s.exited_at, s.updated_at))
+              ELSE NULL END as checkout_sec,
+         COALESCE(
+           NULLIF(s.dwell_duration_seconds, 0),
+           TIMESTAMPDIFF(SECOND, s.entered_at, COALESCE(s.exited_at, NOW()))
+         ) as total_sec
+       FROM retail_walkin_sessions s
+       LEFT JOIN imago_org_db.branches b ON (s.branch_id = b.id OR s.branch_id = b.code)
+       WHERE ${whereSql}
+       ORDER BY s.entered_at DESC`,
+      params
+    );
+
+    const calcAvg = (vals: Array<number | null | undefined>): number | null => {
+      const valid = vals.filter((v): v is number => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) >= 0).map(Number);
+      if (valid.length === 0) return null;
+      return Math.round(valid.reduce((a, b) => a + b, 0) / valid.length);
+    };
+
+    const countValid = (vals: Array<number | null | undefined>): number =>
+      vals.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) >= 0).length;
+
+    const pickBottleneck = (stages: Array<{ label: string; sec: number | null }>) => {
+      const valid = stages.filter((s) => s.sec !== null && s.sec > 0) as Array<{ label: string; sec: number }>;
+      if (valid.length === 0) return { label: 'N/A', sec: null };
+      valid.sort((a, b) => b.sec - a.sec);
+      return valid[0];
+    };
+
+    // Group by branch
+    const branchMap = new Map<string, any[]>();
+    for (const r of sessionRows) {
+      const key = r.branch_code || r.branch_id || 'UNMAPPED';
+      if (!branchMap.has(key)) branchMap.set(key, []);
+      branchMap.get(key)!.push(r);
+    }
+
+    const byBranch = Array.from(branchMap.entries())
+      .map(([branchKey, rows]) => {
+        const sample = rows[0];
+        const entryToAssign = calcAvg(rows.map((r) => r.entry_to_assign_sec));
+        const assignToAccept = calcAvg(rows.map((r) => r.assign_to_accept_sec));
+        const consult = calcAvg(rows.map((r) => r.consult_sec));
+        const checkout = calcAvg(rows.map((r) => r.checkout_sec));
+        const totalAvg = calcAvg(rows.map((r) => r.total_sec));
+        const convertedRows = rows.filter((r) => r.status === 'CONVERTED');
+        const lostRows = rows.filter((r) => r.status === 'LOST');
+        const activeRows = rows.filter((r) => ['ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED'].includes(r.status));
+        const bottleneck = pickBottleneck([
+          { label: 'Entry → Assign', sec: entryToAssign },
+          { label: 'Assign → Accept', sec: assignToAccept },
+          { label: 'Floor Consult', sec: consult },
+          { label: 'POS Checkout', sec: checkout }
+        ]);
+
+        return {
+          branch_id: sample.branch_id,
+          branch_code: branchKey,
+          branch_name: sample.branch_name,
+          city: sample.city,
+          sessions_count: rows.length,
+          converted_count: convertedRows.length,
+          lost_count: lostRows.length,
+          active_count: activeRows.length,
+          conversion_rate: rows.length > 0 ? Number(((convertedRows.length / rows.length) * 100).toFixed(1)) : 0,
+          entry_to_assign_avg_sec: entryToAssign,
+          entry_to_assign_samples: countValid(rows.map((r) => r.entry_to_assign_sec)),
+          assign_to_accept_avg_sec: assignToAccept,
+          assign_to_accept_samples: countValid(rows.map((r) => r.assign_to_accept_sec)),
+          consult_avg_sec: consult,
+          consult_samples: countValid(rows.map((r) => r.consult_sec)),
+          checkout_avg_sec: checkout,
+          checkout_samples: countValid(rows.map((r) => r.checkout_sec)),
+          total_avg_sec: totalAvg,
+          converted_avg_sec: calcAvg(convertedRows.map((r) => r.total_sec)),
+          lost_avg_sec: calcAvg(lostRows.map((r) => r.total_sec)),
+          bottleneck_stage: bottleneck.label,
+          bottleneck_avg_sec: bottleneck.sec
+        };
+      })
+      .sort((a, b) => b.sessions_count - a.sessions_count);
+
+    // Overall summary
+    const overallEntryAssign = calcAvg(sessionRows.map((r: any) => r.entry_to_assign_sec));
+    const overallAssignAccept = calcAvg(sessionRows.map((r: any) => r.assign_to_accept_sec));
+    const overallConsult = calcAvg(sessionRows.map((r: any) => r.consult_sec));
+    const overallCheckout = calcAvg(sessionRows.map((r: any) => r.checkout_sec));
+    const overallConverted = sessionRows.filter((r: any) => r.status === 'CONVERTED');
+    const overallLost = sessionRows.filter((r: any) => r.status === 'LOST');
+    const overallBottleneck = pickBottleneck([
+      { label: 'Entry → Assign', sec: overallEntryAssign },
+      { label: 'Assign → Accept', sec: overallAssignAccept },
+      { label: 'Floor Consult', sec: overallConsult },
+      { label: 'POS Checkout', sec: overallCheckout }
+    ]);
+
+    // Consecutive event transitions from retail_session_timeline (computed safely with LAG)
+    const [timelineRows]: any = await pool.query(
+      `SELECT
+         ev.session_id,
+         ev.from_status,
+         ev.to_status,
+         ev.notes,
+         ev.created_at,
+         COALESCE(b.code, s.branch_id) as branch_code,
+         COALESCE(b.name, s.branch_id) as branch_name,
+         LAG(ev.created_at) OVER (PARTITION BY ev.session_id ORDER BY ev.created_at ASC, ev.id ASC) as prev_event_at,
+         LAG(ev.to_status) OVER (PARTITION BY ev.session_id ORDER BY ev.created_at ASC, ev.id ASC) as prev_to_status
+       FROM retail_session_timeline ev
+       JOIN retail_walkin_sessions s ON ev.session_id = s.id
+       LEFT JOIN imago_org_db.branches b ON (s.branch_id = b.id OR s.branch_id = b.code)
+       WHERE ${whereSql}
+       ORDER BY ev.session_id, ev.created_at ASC`,
+      params
+    );
+
+    const transitionBuckets = new Map<string, {
+      from_stage: string;
+      to_stage: string;
+      branch_code: string;
+      branch_name: string;
+      durations: number[];
+    }>();
+
+    for (const ev of timelineRows) {
+      if (!ev.prev_event_at) continue;
+      const diffSec = Math.max(0, Math.round((new Date(ev.created_at).getTime() - new Date(ev.prev_event_at).getTime()) / 1000));
+      const fromStage = ev.from_status || ev.prev_to_status || 'ENTERED';
+      const noteLower = String(ev.notes || '').toLowerCase();
+      const toStage = noteLower.includes('accepted customer assignment')
+        ? 'ACCEPTED'
+        : noteLower.includes('rejected assignment')
+          ? 'REJECTED'
+          : noteLower.includes('assignment removed')
+            ? 'UNASSIGNED'
+            : (ev.to_status || 'UPDATED');
+      const bucketKey = `${ev.branch_code}::${fromStage}->${toStage}`;
+      if (!transitionBuckets.has(bucketKey)) {
+        transitionBuckets.set(bucketKey, {
+          from_stage: fromStage,
+          to_stage: toStage,
+          branch_code: ev.branch_code,
+          branch_name: ev.branch_name,
+          durations: []
+        });
+      }
+      transitionBuckets.get(bucketKey)!.durations.push(diffSec);
+    }
+
+    const percentile = (sorted: number[], p: number) => {
+      if (sorted.length === 0) return 0;
+      const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+      return sorted[idx];
+    };
+
+    const transitions = Array.from(transitionBuckets.values())
+      .map((b) => {
+        const sorted = [...b.durations].sort((x, y) => x - y);
+        const avg = Math.round(sorted.reduce((sum, x) => sum + x, 0) / sorted.length);
+        return {
+          branch_code: b.branch_code,
+          branch_name: b.branch_name,
+          from_stage: b.from_stage,
+          to_stage: b.to_stage,
+          count: sorted.length,
+          avg_sec: avg,
+          median_sec: percentile(sorted, 0.5),
+          p90_sec: percentile(sorted, 0.9),
+          min_sec: sorted[0],
+          max_sec: sorted[sorted.length - 1]
+        };
+      })
+      .sort((a, b) => b.count - a.count || b.avg_sec - a.avg_sec);
+
+    // Top SLA outliers (sessions with slowest entry->assign, accept, or total dwell)
+    const outliers = [...sessionRows]
+      .sort((a: any, b: any) => (Number(b.total_sec) || 0) - (Number(a.total_sec) || 0))
+      .slice(0, 15)
+      .map((r: any) => ({
+        id: r.id,
+        session_number: r.session_number,
+        branch_code: r.branch_code,
+        branch_name: r.branch_name,
+        customer_name: r.customer_name || 'Walk-In Shopper',
+        assigned_employee_name: r.assigned_employee_name || 'Unassigned',
+        status: r.status,
+        entry_to_assign_sec: r.entry_to_assign_sec,
+        assign_to_accept_sec: r.assign_to_accept_sec,
+        consult_sec: r.consult_sec,
+        checkout_sec: r.checkout_sec,
+        total_sec: r.total_sec
+      }));
+
+    res.json({
+      success: true,
+      data: {
+        summary: {
+          total_sessions: sessionRows.length,
+          converted_count: overallConverted.length,
+          lost_count: overallLost.length,
+          entry_to_assign_avg_sec: overallEntryAssign,
+          assign_to_accept_avg_sec: overallAssignAccept,
+          consult_avg_sec: overallConsult,
+          checkout_avg_sec: overallCheckout,
+          total_avg_sec: calcAvg(sessionRows.map((r: any) => r.total_sec)),
+          converted_avg_sec: calcAvg(overallConverted.map((r: any) => r.total_sec)),
+          lost_avg_sec: calcAvg(overallLost.map((r: any) => r.total_sec)),
+          bottleneck_stage: overallBottleneck.label,
+          bottleneck_avg_sec: overallBottleneck.sec
+        },
+        byBranch,
+        transitions,
+        outliers
+      }
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: 'Failed to analyze stage durations by branch', error: error.message });
+  }
+};
+
 

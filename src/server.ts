@@ -9,6 +9,7 @@ import analyticsRoutes from './modules/analytics/analytics.routes';
 import greetingRoutes from './modules/greeting/greeting.routes';
 import kioskRoutes from './modules/kiosk/kiosk.routes';
 import salesRoutes from './modules/sales-command/sales.routes';
+import { ensureWalkinEnhancements } from './database/ensureWalkinEnhancements';
 
 dotenv.config();
 
@@ -64,6 +65,7 @@ const server = app.listen(PORT, async () => {
   console.log(`📡 Database: imago_footfall_db`);
   console.log(`=======================================================`);
   await testConnection();
+  await ensureWalkinEnhancements();
 });
 
 export default app;
