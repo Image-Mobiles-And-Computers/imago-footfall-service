@@ -3,6 +3,23 @@ import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { seedFootfallData } from '../../database/seeds/seed-footfall-taxonomies';
 
+const syncRetailBrandToFinance = (brand: { id: string; code: string; name: string }) => {
+  const financeUrl = process.env.FINANCE_SERVICE_URL || 'http://127.0.0.1:4009';
+  const secret = process.env.INTERNAL_SERVICE_SECRET || 'imago_internal_mesh_secret_2026';
+  fetch(`${financeUrl}/api/finance/internal/parties/upsert-oem`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-internal-secret': secret },
+    body: JSON.stringify({
+      source_module: 'RETAIL_CATALOG_BRAND',
+      external_entity_id: brand.id,
+      external_code: brand.code,
+      external_name: brand.name
+    })
+  }).catch((err: any) => {
+    console.warn('[Catalog -> Finance OEM Sync] Non-fatal webhook error:', err?.message || err);
+  });
+};
+
 // ==============================================================================
 // 1. BRAND MASTER CONTROLLER
 // ==============================================================================
@@ -62,6 +79,9 @@ export const createBrand = async (req: Request, res: Response) => {
     );
 
     const [created]: any = await pool.query('SELECT * FROM retail_brand_master WHERE id = ?', [id]);
+    if (created[0]) {
+      syncRetailBrandToFinance(created[0]);
+    }
     res.status(201).json({ success: true, message: 'Brand created successfully', data: created[0] });
   } catch (error: any) {
     if (error.code === 'ER_DUP_ENTRY') {
@@ -99,6 +119,9 @@ export const updateBrand = async (req: Request, res: Response) => {
     }
 
     const [updated]: any = await pool.query('SELECT * FROM retail_brand_master WHERE id = ?', [id]);
+    if (updated[0]) {
+      syncRetailBrandToFinance(updated[0]);
+    }
     res.json({ success: true, message: 'Brand updated successfully', data: updated[0] });
   } catch (error: any) {
     res.status(500).json({ success: false, message: 'Failed to update brand', error: error.message });
