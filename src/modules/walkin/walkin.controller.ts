@@ -455,9 +455,10 @@ export const updateWalkInSku = async (req: AuthRequest, res: Response) => {
     await connection.query(
       `UPDATE retail_walkin_sessions
        SET requested_sku_code = ?,
-           requested_product_name = ?
+           requested_product_name = ?,
+           requested_product_id = CASE WHEN ? IS NULL THEN NULL ELSE requested_product_id END
        WHERE id = ?`,
-      [cleanSku, cleanName, id]
+      [cleanSku, cleanName, cleanSku, id]
     );
 
     await connection.query(
