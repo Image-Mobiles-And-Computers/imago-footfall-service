@@ -434,6 +434,9 @@ export const createProduct = async (req: Request, res: Response) => {
       gst_rate_pct = 18.00,
       msrp,
       cost_price,
+      default_min_stock,
+      default_reorder_point,
+      default_target_max,
       grade_a_price,
       grade_b_price,
       grade_c_price,
@@ -476,6 +479,9 @@ export const createProduct = async (req: Request, res: Response) => {
     const targetCost = cost_price !== undefined ? parseFloat(cost_price) : Math.round(parseFloat(msrp || 0) * 0.82);
     const targetMsrp = parseFloat(msrp || 0);
     const targetGst = parseFloat(gst_rate_pct || 18.00);
+    const targetMinStock = Math.max(0, parseInt(default_min_stock ?? 0, 10) || 0);
+    const targetReorderPoint = Math.max(targetMinStock, parseInt(default_reorder_point ?? targetMinStock, 10) || 0);
+    const targetMaxQty = Math.max(targetReorderPoint, parseInt(default_target_max ?? 0, 10) || 0);
     const targetActive = is_active !== undefined ? (is_active === true || is_active === 1 || is_active === 'true') : true;
 
     const gaBuy = grade_a_price !== undefined ? parseFloat(grade_a_price) : 0;
@@ -491,8 +497,8 @@ export const createProduct = async (req: Request, res: Response) => {
 
     const id = uuidv4();
     await pool.query(
-      `INSERT INTO retail_product_master (id, brand_id, brand_name, category_id, category_name, model_name, sku_code, default_variant, tracking_type, hsn_code, gst_rate_pct, msrp, cost_price, grade_a_price, grade_b_price, grade_c_price, grade_d_price, grade_a_resale_price, grade_b_resale_price, grade_c_resale_price, grade_d_resale_price, is_active, is_buyback_allowed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO retail_product_master (id, brand_id, brand_name, category_id, category_name, model_name, sku_code, default_variant, tracking_type, hsn_code, gst_rate_pct, msrp, cost_price, default_min_stock, default_reorder_point, default_target_max, grade_a_price, grade_b_price, grade_c_price, grade_d_price, grade_a_resale_price, grade_b_resale_price, grade_c_resale_price, grade_d_resale_price, is_active, is_buyback_allowed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         brand_id,
@@ -507,6 +513,9 @@ export const createProduct = async (req: Request, res: Response) => {
         targetGst,
         targetMsrp,
         targetCost,
+        targetMinStock,
+        targetReorderPoint,
+        targetMaxQty,
         gaBuy,
         gbBuy,
         gcBuy,
@@ -524,8 +533,8 @@ export const createProduct = async (req: Request, res: Response) => {
     try {
       await pool.query(
         `INSERT INTO imago_inventory_db.inv_catalog_skus
-         (sku_id, sku_code, product_id, brand_id, category_id, brand_name, category_code, model_name, tracking_type, hsn_code, gst_rate_pct, mrp, cost_price_target)
-         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (sku_id, sku_code, product_id, brand_id, category_id, brand_name, category_code, model_name, tracking_type, hsn_code, gst_rate_pct, mrp, cost_price_target, default_min_stock, default_reorder_point, default_target_max)
+         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            product_id = VALUES(product_id),
            brand_name = VALUES(brand_name),
@@ -535,7 +544,10 @@ export const createProduct = async (req: Request, res: Response) => {
            hsn_code = VALUES(hsn_code),
            gst_rate_pct = VALUES(gst_rate_pct),
            mrp = VALUES(mrp),
-           cost_price_target = VALUES(cost_price_target)`,
+           cost_price_target = VALUES(cost_price_target),
+           default_min_stock = VALUES(default_min_stock),
+           default_reorder_point = VALUES(default_reorder_point),
+           default_target_max = VALUES(default_target_max)`,
         [
           finalSku,
           id,
@@ -548,7 +560,10 @@ export const createProduct = async (req: Request, res: Response) => {
           hsn_code,
           targetGst,
           targetMsrp,
-          targetCost
+          targetCost,
+          targetMinStock,
+          targetReorderPoint,
+          targetMaxQty
         ]
       );
     } catch (syncErr) {
@@ -579,6 +594,9 @@ export const updateProduct = async (req: Request, res: Response) => {
       gst_rate_pct,
       msrp,
       cost_price,
+      default_min_stock,
+      default_reorder_point,
+      default_target_max,
       grade_a_price,
       grade_b_price,
       grade_c_price,
@@ -617,6 +635,9 @@ export const updateProduct = async (req: Request, res: Response) => {
     const finalGst = gst_rate_pct !== undefined ? parseFloat(gst_rate_pct) : existing[0].gst_rate_pct;
     const finalMsrp = msrp !== undefined ? parseFloat(msrp) : existing[0].msrp;
     const finalCost = cost_price !== undefined ? parseFloat(cost_price) : existing[0].cost_price;
+    const finalMinStock = default_min_stock !== undefined ? Math.max(0, parseInt(default_min_stock, 10) || 0) : Number(existing[0].default_min_stock || 0);
+    const finalReorderPoint = default_reorder_point !== undefined ? Math.max(finalMinStock, parseInt(default_reorder_point, 10) || 0) : Number(existing[0].default_reorder_point || 0);
+    const finalTargetMax = default_target_max !== undefined ? Math.max(finalReorderPoint, parseInt(default_target_max, 10) || 0) : Number(existing[0].default_target_max || 0);
     const finalModel = model_name !== undefined ? model_name : existing[0].model_name;
     const finalVariant = default_variant !== undefined ? default_variant : existing[0].default_variant;
 
@@ -643,6 +664,9 @@ export const updateProduct = async (req: Request, res: Response) => {
            gst_rate_pct = COALESCE(?, gst_rate_pct),
            msrp = COALESCE(?, msrp),
            cost_price = COALESCE(?, cost_price),
+           default_min_stock = ?,
+           default_reorder_point = ?,
+           default_target_max = ?,
            grade_a_price = COALESCE(?, grade_a_price),
            grade_b_price = COALESCE(?, grade_b_price),
            grade_c_price = COALESCE(?, grade_c_price),
@@ -667,6 +691,9 @@ export const updateProduct = async (req: Request, res: Response) => {
         finalGst,
         finalMsrp,
         finalCost,
+        finalMinStock,
+        finalReorderPoint,
+        finalTargetMax,
         finalGaBuy,
         finalGbBuy,
         finalGcBuy,
@@ -685,8 +712,8 @@ export const updateProduct = async (req: Request, res: Response) => {
     try {
       await pool.query(
         `INSERT INTO imago_inventory_db.inv_catalog_skus
-         (sku_id, sku_code, product_id, brand_id, category_id, brand_name, category_code, model_name, tracking_type, hsn_code, gst_rate_pct, mrp, cost_price_target)
-         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (sku_id, sku_code, product_id, brand_id, category_id, brand_name, category_code, model_name, tracking_type, hsn_code, gst_rate_pct, mrp, cost_price_target, default_min_stock, default_reorder_point, default_target_max)
+         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            brand_name = VALUES(brand_name),
            category_code = VALUES(category_code),
@@ -695,7 +722,10 @@ export const updateProduct = async (req: Request, res: Response) => {
            hsn_code = VALUES(hsn_code),
            gst_rate_pct = VALUES(gst_rate_pct),
            mrp = VALUES(mrp),
-           cost_price_target = VALUES(cost_price_target)`,
+           cost_price_target = VALUES(cost_price_target),
+           default_min_stock = VALUES(default_min_stock),
+           default_reorder_point = VALUES(default_reorder_point),
+           default_target_max = VALUES(default_target_max)`,
         [
           finalSku,
           id,
@@ -708,7 +738,10 @@ export const updateProduct = async (req: Request, res: Response) => {
           finalHsn,
           finalGst,
           finalMsrp,
-          finalCost
+          finalCost,
+          finalMinStock,
+          finalReorderPoint,
+          finalTargetMax
         ]
       );
     } catch (syncErr) {
