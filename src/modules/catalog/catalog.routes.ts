@@ -62,6 +62,67 @@ router.post('/oem-bays', authenticateJwt, requireAnyPermission(['catalog:manage'
 router.put('/oem-bays/:id', authenticateJwt, requireAnyPermission(['catalog:manage', 'audit:asset:verify', 'audit:session:manage']), updateOemBay);
 router.delete('/oem-bays/:id', authenticateJwt, requireAnyPermission(['catalog:manage', 'audit:session:manage']), deleteOemBay);
 
+import { pool } from '../../config/db';
+
+// Internal Service-to-Service Catalog Snapshot & Read-Through Lookup (Phase 2 SSOT)
+router.get('/internal/catalog-snapshot', async (req, res) => {
+  const expectedKey = process.env.IMAGO_INTERNAL_SERVICE_KEY || 'imago_internal_service_key_2026';
+  if (req.headers['x-imago-service-key'] !== expectedKey) {
+    return res.status(401).json({ success: false, message: 'Invalid internal service key' });
+  }
+  try {
+    const [rows]: any = await pool.query(
+      `SELECT p.sku_code AS skuCode, p.id AS productId, p.brand_id AS brandId, p.category_id AS categoryId,
+              p.brand_name AS brandName, COALESCE(c.code, 'SMARTPHONES') AS categoryCode,
+              TRIM(CONCAT(p.model_name, ' ', COALESCE(p.default_variant, ''))) AS modelName,
+              COALESCE(p.tracking_type, 'SERIALIZED_IMEI') AS trackingType,
+              COALESCE(p.hsn_code, '85171300') AS hsnCode,
+              COALESCE(p.gst_rate_pct, 18) AS gstRatePct,
+              COALESCE(p.msrp, 0) AS mrp,
+              COALESCE(p.cost_price, 0) AS costPriceTarget,
+              COALESCE(p.default_min_stock, 0) AS defaultMinStock,
+              COALESCE(p.default_reorder_point, 0) AS defaultReorderPoint,
+              COALESCE(p.default_target_max, 0) AS defaultTargetMax
+       FROM retail_product_master p
+       LEFT JOIN retail_category_master c ON c.id = p.category_id
+       WHERE p.sku_code IS NOT NULL AND p.sku_code <> ''`
+    );
+    return res.json({ success: true, data: rows });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.get('/internal/skus/:skuCode', async (req, res) => {
+  const expectedKey = process.env.IMAGO_INTERNAL_SERVICE_KEY || 'imago_internal_service_key_2026';
+  if (req.headers['x-imago-service-key'] !== expectedKey) {
+    return res.status(401).json({ success: false, message: 'Invalid internal service key' });
+  }
+  try {
+    const [rows]: any = await pool.query(
+      `SELECT p.sku_code AS skuCode, p.id AS productId, p.brand_id AS brandId, p.category_id AS categoryId,
+              p.brand_name AS brandName, COALESCE(c.code, 'SMARTPHONES') AS categoryCode,
+              TRIM(CONCAT(p.model_name, ' ', COALESCE(p.default_variant, ''))) AS modelName,
+              COALESCE(p.tracking_type, 'SERIALIZED_IMEI') AS trackingType,
+              COALESCE(p.hsn_code, '85171300') AS hsnCode,
+              COALESCE(p.gst_rate_pct, 18) AS gstRatePct,
+              COALESCE(p.msrp, 0) AS mrp,
+              COALESCE(p.cost_price, 0) AS costPriceTarget,
+              COALESCE(p.default_min_stock, 0) AS defaultMinStock,
+              COALESCE(p.default_reorder_point, 0) AS defaultReorderPoint,
+              COALESCE(p.default_target_max, 0) AS defaultTargetMax
+       FROM retail_product_master p
+       LEFT JOIN retail_category_master c ON c.id = p.category_id
+       WHERE UPPER(p.sku_code) = UPPER(?) LIMIT 1`,
+      [req.params.skuCode]
+    );
+    if (!rows[0]) return res.status(404).json({ success: false, message: 'SKU not found' });
+    return res.json({ success: true, data: rows[0] });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // Super Admin Reset / Seed Re-sync
 router.post('/admin/reset-taxonomies', authenticateJwt, requirePermission('catalog:manage'), resetMasterCatalog);
 

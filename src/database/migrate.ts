@@ -24,8 +24,7 @@ export async function runMigrations(): Promise<void> {
     // 3. Read migration files
     const migrationsDir = path.join(__dirname, 'migrations');
     if (!fs.existsSync(migrationsDir)) {
-      console.log('[Footfall Migration] No migrations directory found.');
-      return;
+      throw new Error(`[Footfall Migration] Migrations directory missing at ${migrationsDir}`);
     }
 
     const files = fs.readdirSync(migrationsDir)

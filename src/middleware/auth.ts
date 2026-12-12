@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
+import { verifyImagoToken } from '@image-mobiles-and-computers/auth-sdk';
 import { pool } from '../config/db';
 
 export interface AuthenticatedUser {
@@ -21,43 +21,13 @@ export interface AuthRequest extends Request {
 export const authenticateJwt = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    if (req.headers['x-user-role']) {
-      req.user = {
-        id: (req.headers['x-user-id'] as string) || 'dev-super-admin',
-        employee_code: 'DEV-001',
-        full_name: 'Dev Super Admin',
-        email: 'dev@image.local',
-        roles: [String(req.headers['x-user-role'])],
-        role_scopes: ['GLOBAL'],
-        permissions: []
-      };
-      
-      try {
-        const [permRows]: any = await pool.query(
-          `SELECT DISTINCT p.code 
-           FROM imago_iam_db.permissions p
-           JOIN imago_iam_db.role_permissions rp ON p.id = rp.permission_id
-           JOIN imago_iam_db.roles r ON rp.role_id = r.id
-           WHERE r.name IN (?)`,
-          [req.user.roles]
-        );
-        if (Array.isArray(permRows)) {
-          req.user.permissions = permRows.map((r: any) => r.code);
-        }
-      } catch (err) {
-        // non-blocking
-      }
-
-      return next();
-    }
     res.status(401).json({ success: false, message: 'Authentication required. Missing Bearer token.' });
     return;
   }
 
   const token = authHeader.split(' ')[1];
   try {
-    const secret = process.env.JWT_SECRET || 'imago_enterprise_erp_jwt_secret_key_image_2026';
-    const decoded = jwt.verify(token, secret) as any;
+    const decoded = await verifyImagoToken(token);
 
     req.user = {
       id: decoded.userId || decoded.id,
@@ -66,7 +36,7 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
       email: decoded.email,
       department_id: decoded.departmentId || decoded.department_id,
       branch_id: decoded.branchId || decoded.branch_id,
-      roles: decoded.roles || (req.headers['x-user-role'] ? [String(req.headers['x-user-role'])] : ['STAFF']),
+      roles: decoded.roles || ['STAFF'],
       role_scopes: decoded.role_scopes || ['BRANCH'],
       permissions: decoded.permissions || []
     };
@@ -103,8 +73,7 @@ export const optionalAuthenticateJwt = async (req: AuthRequest, res: Response, n
 
   const token = authHeader.split(' ')[1];
   try {
-    const secret = process.env.JWT_SECRET || 'imago_enterprise_erp_jwt_secret_key_image_2026';
-    const decoded = jwt.verify(token, secret) as any;
+    const decoded = await verifyImagoToken(token);
 
     req.user = {
       id: decoded.userId || decoded.id,
@@ -113,7 +82,7 @@ export const optionalAuthenticateJwt = async (req: AuthRequest, res: Response, n
       email: decoded.email,
       department_id: decoded.departmentId || decoded.department_id,
       branch_id: decoded.branchId || decoded.branch_id,
-      roles: decoded.roles || (req.headers['x-user-role'] ? [String(req.headers['x-user-role'])] : ['STAFF']),
+      roles: decoded.roles || ['STAFF'],
       role_scopes: decoded.role_scopes || ['BRANCH'],
       permissions: decoded.permissions || []
     };

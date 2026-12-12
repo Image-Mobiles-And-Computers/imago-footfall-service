@@ -570,6 +570,30 @@ export const createProduct = async (req: Request, res: Response) => {
       console.warn('[Catalog Sync] Could not sync SKU to inv_catalog_skus:', syncErr);
     }
 
+    // Emit catalog.sku.upserted onto distributed Redis Stream EventBus (Phase 2 Zero-Breakage SSOT)
+    try {
+      const { getEventBus } = require('@image-mobiles-and-computers/event-bus');
+      void getEventBus().publish('catalog.sku.upserted', {
+        skuCode: finalSku,
+        productId: id,
+        brandId: brand_id,
+        categoryId: category_id,
+        brandName,
+        categoryCode: catCode,
+        modelName: model_name + (default_variant ? ' ' + default_variant : ''),
+        trackingType: tracking_type,
+        hsnCode: hsn_code,
+        gstRatePct: targetGst,
+        mrp: targetMsrp,
+        costPriceTarget: targetCost,
+        defaultMinStock: targetMinStock,
+        defaultReorderPoint: targetReorderPoint,
+        defaultTargetMax: targetMaxQty
+      });
+    } catch {
+      // Non-blocking
+    }
+
     const [created]: any = await pool.query('SELECT * FROM retail_product_master WHERE id = ?', [id]);
     res.status(201).json({ success: true, message: 'Product created and synced to inventory catalog successfully', data: created[0] });
   } catch (error: any) {
@@ -746,6 +770,30 @@ export const updateProduct = async (req: Request, res: Response) => {
       );
     } catch (syncErr) {
       console.warn('[Catalog Sync] Could not sync updated SKU to inv_catalog_skus:', syncErr);
+    }
+
+    // Emit catalog.sku.upserted onto distributed Redis Stream EventBus (Phase 2 Zero-Breakage SSOT)
+    try {
+      const { getEventBus } = require('@image-mobiles-and-computers/event-bus');
+      void getEventBus().publish('catalog.sku.upserted', {
+        skuCode: finalSku,
+        productId: id,
+        brandId: brand_id || existing[0].brand_id,
+        categoryId: category_id || existing[0].category_id,
+        brandName,
+        categoryCode,
+        modelName: finalModel + (finalVariant ? ' ' + finalVariant : ''),
+        trackingType: finalTracking,
+        hsnCode: finalHsn,
+        gstRatePct: finalGst,
+        mrp: finalMsrp,
+        costPriceTarget: finalCost,
+        defaultMinStock: finalMinStock,
+        defaultReorderPoint: finalReorderPoint,
+        defaultTargetMax: finalTargetMax
+      });
+    } catch {
+      // Non-blocking
     }
 
     const [updated]: any = await pool.query('SELECT * FROM retail_product_master WHERE id = ?', [id]);
