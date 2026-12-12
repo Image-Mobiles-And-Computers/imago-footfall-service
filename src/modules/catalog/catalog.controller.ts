@@ -11,7 +11,11 @@ import {
 
 const syncRetailBrandToFinance = (brand: { id: string; code: string; name: string }) => {
   const financeUrl = process.env.FINANCE_SERVICE_URL || 'http://127.0.0.1:4009';
-  const secret = process.env.INTERNAL_SERVICE_SECRET || 'imago_internal_mesh_secret_2026';
+  const secret = process.env.INTERNAL_SERVICE_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'imago_internal_mesh_secret_2026');
+  if (!secret) {
+    console.error('[Catalog -> Finance OEM Sync] INTERNAL_SERVICE_SECRET is required in production.');
+    return;
+  }
   fetch(`${financeUrl}/api/finance/internal/parties/upsert-oem`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-internal-secret': secret },
