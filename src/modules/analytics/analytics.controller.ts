@@ -2,6 +2,12 @@ import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { AuthRequest } from '../../middleware/auth';
 import { resolveBranchScope, isGlobalUser } from '../../middleware/rbacScope';
+import {
+  extractAuthHeader,
+  fetchOrgBranches,
+  fetchOrgUsers,
+  findBranchInList
+} from '../../utils/serviceClients';
 
 export const getBranchLiveMetrics = async (req: AuthRequest, res: Response) => {
   try {
@@ -115,32 +121,46 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
     const daysNum = parseInt(days as string, 10) || 7;
     const { targetBranchId, isGlobal, branchName: scopedBranchName } = await resolveBranchScope(req, branch_id as string);
 
+    const authHeader = extractAuthHeader(req);
+    const orgBranches = await fetchOrgBranches(authHeader);
+
     // 1. Cross-Branch Heatmap & Ranking (narrowed to branch if selected)
-    const branchStatsQuery = `
-      SELECT 
-         b.id as branch_id,
-         b.name as branch_name,
-         b.code as branch_code,
-         b.city,
+    const sessionWhere = targetBranchId ? 'AND s.branch_id = ?' : '';
+    const sessionParams = targetBranchId ? [daysNum, targetBranchId] : [daysNum];
+    const [branchAggRows]: any = await pool.query(
+      `SELECT
+         s.branch_id,
          COUNT(s.id) as footfall,
          SUM(CASE WHEN s.status = 'CONVERTED' THEN 1 ELSE 0 END) as conversions,
-         ROUND(
-           CASE WHEN COUNT(s.id) > 0 
-           THEN (SUM(CASE WHEN s.status = 'CONVERTED' THEN 1 ELSE 0 END) / COUNT(s.id)) * 100 
-           ELSE 0 END, 1
-         ) as conversion_rate,
          COALESCE(SUM(c.invoice_amount), 0) as total_revenue
-       FROM imago_org_db.branches b
-       LEFT JOIN retail_walkin_sessions s 
-         ON b.id = s.branch_id AND s.entered_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
-       LEFT JOIN retail_conversions c 
-         ON s.id = c.session_id
-       ${targetBranchId ? 'WHERE b.id = ?' : ''}
-       GROUP BY b.id, b.name, b.code, b.city
-       ORDER BY footfall DESC
-    `;
-    const branchStatsParams = targetBranchId ? [daysNum, targetBranchId] : [daysNum];
-    const [branchStats]: any = await pool.query(branchStatsQuery, branchStatsParams);
+       FROM retail_walkin_sessions s
+       LEFT JOIN retail_conversions c ON s.id = c.session_id
+       WHERE s.entered_at >= DATE_SUB(NOW(), INTERVAL ? DAY) ${sessionWhere}
+       GROUP BY s.branch_id`,
+      sessionParams
+    );
+    const aggByBranch = new Map<string, any>(branchAggRows.map((r: any) => [String(r.branch_id), r]));
+    const filteredOrgBranches = targetBranchId
+      ? orgBranches.filter((b: any) => b.id === targetBranchId || b.code === targetBranchId)
+      : orgBranches;
+    const branchStats = filteredOrgBranches
+      .map((b: any) => {
+        const agg = aggByBranch.get(String(b.id)) || aggByBranch.get(String(b.code)) || {};
+        const footfall = Number(agg.footfall) || 0;
+        const conversions = Number(agg.conversions) || 0;
+        const conversion_rate = footfall > 0 ? Number(((conversions / footfall) * 100).toFixed(1)) : 0;
+        return {
+          branch_id: b.id,
+          branch_name: b.name,
+          branch_code: b.code,
+          city: b.city,
+          footfall,
+          conversions,
+          conversion_rate,
+          total_revenue: Number(agg.total_revenue) || 0
+        };
+      })
+      .sort((a: any, b: any) => b.footfall - a.footfall);
 
     // 2. Lost Revenue Opportunity Calculator by SKU & Model (narrowed to branch if selected)
     let lostRevenueQuery = `
@@ -195,19 +215,31 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
     `;
     const [categoryPareto]: any = await pool.query(paretoQuery, paretoParams);
 
-    // 4. Resolve Central Warehouse / DC from imago_org_db.branches
-    const [warehouseRows]: any = await pool.query(
-      "SELECT id, name, code, address, city, latitude, longitude FROM imago_org_db.branches WHERE code LIKE '%WH%' OR name LIKE '%Warehouse%' LIMIT 1"
+    // 4. Resolve Central Warehouse / DC from org branches
+    const whMatch = orgBranches.find(
+      (b: any) =>
+        String(b.code || '').toUpperCase().includes('WH') ||
+        String(b.name || '').toLowerCase().includes('warehouse')
     );
-    const warehouse = warehouseRows[0] || {
-      id: '3df88d10-ee71-496d-9934-e9a01963e290',
-      name: 'Central Spares & Devices Warehouse',
-      code: 'BR-WH-CENTRAL',
-      address: 'Plot 48, EPIP Zone, Whitefield Industrial Area, Bengaluru, Karnataka 560066',
-      city: 'Bengaluru',
-      latitude: 12.9784,
-      longitude: 77.7289
-    };
+    const warehouse = whMatch
+      ? {
+          id: whMatch.id,
+          name: whMatch.name,
+          code: whMatch.code,
+          address: whMatch.address,
+          city: whMatch.city,
+          latitude: whMatch.latitude,
+          longitude: whMatch.longitude
+        }
+      : {
+          id: '3df88d10-ee71-496d-9934-e9a01963e290',
+          name: 'Central Spares & Devices Warehouse',
+          code: 'BR-WH-CENTRAL',
+          address: 'Plot 48, EPIP Zone, Whitefield Industrial Area, Bengaluru, Karnataka 560066',
+          city: 'Bengaluru',
+          latitude: 12.9784,
+          longitude: 77.7289
+        };
 
     // 5. Stockout Alerts: Query actionable physical SKU stockouts with exact destination showroom
     let stockoutQuery = `
@@ -216,18 +248,11 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
          COALESCE(p.brand_name, 'Generic') as brand_name,
          COALESCE(p.category_name, 'Smartphones') as category_name,
          l.branch_id,
-         COALESCE(b.name, 'Regional Showroom') as branch_name,
-         COALESCE(b.code, 'SHOWROOM') as branch_code,
-         COALESCE(b.address, 'Bengaluru') as branch_address,
-         COALESCE(b.city, 'Bengaluru') as branch_city,
-         b.latitude as branch_latitude,
-         b.longitude as branch_longitude,
          COUNT(l.id) as stockout_count,
          ROUND(COUNT(l.id) * COALESCE(p.msrp, AVG(l.quoted_price), AVG(l.customer_budget), 50000.00), 2) as estimated_revenue_loss
        FROM retail_lost_opportunities l
        LEFT JOIN retail_product_master p ON l.product_id = p.id
        JOIN retail_reason_taxonomies t ON l.taxonomy_id = t.id
-       LEFT JOIN imago_org_db.branches b ON l.branch_id = b.id
        WHERE t.code LIKE 'STOCK_%'
          AND l.logged_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
     `;
@@ -237,12 +262,24 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
       stockoutQueryParams.push(targetBranchId);
     }
     stockoutQuery += `
-       GROUP BY sku_name, brand_name, category_name, p.msrp, l.branch_id, b.name, b.code, b.address, b.city, b.latitude, b.longitude
+       GROUP BY sku_name, brand_name, category_name, p.msrp, l.branch_id
        HAVING sku_name IS NOT NULL AND sku_name != 'Unspecified SKU' AND stockout_count >= 1
        ORDER BY estimated_revenue_loss DESC
        LIMIT 15
     `;
-    const [stockoutRows]: any = await pool.query(stockoutQuery, stockoutQueryParams);
+    const [rawStockoutRows]: any = await pool.query(stockoutQuery, stockoutQueryParams);
+    const stockoutRows = rawStockoutRows.map((row: any) => {
+      const br = findBranchInList(orgBranches, row.branch_id);
+      return {
+        ...row,
+        branch_name: br?.name || 'Regional Showroom',
+        branch_code: br?.code || 'SHOWROOM',
+        branch_address: br?.address || 'Bengaluru',
+        branch_city: br?.city || 'Bengaluru',
+        branch_latitude: br?.latitude || null,
+        branch_longitude: br?.longitude || null
+      };
+    });
 
     const stockoutAlerts = stockoutRows.map((row: any) => ({
       sku_name: row.sku_name,
@@ -274,8 +311,8 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
       } else if (branchStats.length > 0) {
         targetBranchName = branchStats[0].branch_name;
       } else {
-        const [bRows]: any = await pool.query('SELECT name FROM imago_org_db.branches WHERE id = ?', [targetBranchId]);
-        if (bRows[0]?.name) targetBranchName = bRows[0].name;
+        const br = findBranchInList(orgBranches, targetBranchId);
+        if (br?.name) targetBranchName = br.name;
       }
     }
 
@@ -327,7 +364,8 @@ export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
       incidentsParams.push(targetBranchId, targetBranchId);
     }
 
-    const [incidents]: any = await pool.query(
+    const orgBranches = await fetchOrgBranches(extractAuthHeader(req));
+    const [rawIncidents]: any = await pool.query(
       `SELECT 
          l.id,
          l.logged_at,
@@ -342,21 +380,27 @@ export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
          s.session_number,
          s.customer_name,
          s.customer_phone,
+         COALESCE(s.branch_id, l.branch_id) as branch_id,
          TIMESTAMPDIFF(MINUTE, s.entered_at, s.exited_at) as dwell_minutes,
-         b.name as branch_name,
-         b.code as branch_code,
          COALESCE(l.logged_by_employee_name, s.assigned_employee_name, 'Showroom Associate') as logged_by_staff_name
        FROM retail_lost_opportunities l
        LEFT JOIN retail_product_master p ON l.product_id = p.id
        JOIN retail_reason_taxonomies t ON l.taxonomy_id = t.id
        LEFT JOIN retail_walkin_sessions s ON l.session_id = s.id
-       LEFT JOIN imago_org_db.branches b ON s.branch_id = b.id
        WHERE ((p.model_name = ? OR l.requested_sku = ?) OR (? = 'Unspecified SKU' AND p.model_name IS NULL AND (l.requested_sku IS NULL OR l.requested_sku = '')))
          AND l.logged_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
          ${incidentsBranchClause}
        ORDER BY l.logged_at DESC`,
       incidentsParams
     );
+    const incidents = rawIncidents.map((r: any) => {
+      const br = findBranchInList(orgBranches, r.branch_id);
+      return {
+        ...r,
+        branch_name: br?.name || null,
+        branch_code: br?.code || null
+      };
+    });
 
     // 2. Breakdown by Showroom Branch
     const branchParams: any[] = [skuStr, skuStr, skuStr, daysNum];
@@ -366,9 +410,9 @@ export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
       branchParams.push(targetBranchId, targetBranchId);
     }
 
-    const [branchBreakdown]: any = await pool.query(
+    const [rawBranchBreakdown]: any = await pool.query(
       `SELECT 
-         COALESCE(b.name, 'Flagship Showroom') as branch_name,
+         COALESCE(s.branch_id, l.branch_id) as branch_id,
          COUNT(l.id) as lost_count,
          SUM(CASE WHEN t.code LIKE 'STOCK_%' THEN 1 ELSE 0 END) as stockout_count,
          SUM(CASE WHEN t.code LIKE 'PRICE_%' THEN 1 ELSE 0 END) as price_loss_count
@@ -376,14 +420,22 @@ export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
        LEFT JOIN retail_product_master p ON l.product_id = p.id
        JOIN retail_reason_taxonomies t ON l.taxonomy_id = t.id
        LEFT JOIN retail_walkin_sessions s ON l.session_id = s.id
-       LEFT JOIN imago_org_db.branches b ON s.branch_id = b.id
        WHERE ((p.model_name = ? OR l.requested_sku = ?) OR (? = 'Unspecified SKU' AND p.model_name IS NULL AND (l.requested_sku IS NULL OR l.requested_sku = '')))
          AND l.logged_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
          ${branchClause}
-       GROUP BY b.id, b.name
+       GROUP BY COALESCE(s.branch_id, l.branch_id)
        ORDER BY lost_count DESC`,
       branchParams
     );
+    const branchBreakdown = rawBranchBreakdown.map((r: any) => {
+      const br = findBranchInList(orgBranches, r.branch_id);
+      return {
+        branch_name: br?.name || 'Flagship Showroom',
+        lost_count: r.lost_count,
+        stockout_count: r.stockout_count,
+        price_loss_count: r.price_loss_count
+      };
+    });
 
     // 3. Reason Taxonomy Pareto for this model
     const paretoModelParams: any[] = [skuStr, skuStr, skuStr, daysNum];
@@ -860,9 +912,9 @@ export const getBranchComparison = async (req: AuthRequest, res: Response) => {
       primaryId = userBranchId;
     }
 
+    const orgBranches = await fetchOrgBranches(extractAuthHeader(req));
     if (!primaryId) {
-      const [firstBranch]: any = await pool.query('SELECT id FROM imago_org_db.branches LIMIT 1');
-      primaryId = firstBranch[0]?.id;
+      primaryId = orgBranches[0]?.id;
     }
 
     const resolvedPrimaryId: string = primaryId || 'NETWORK_AVG';
@@ -874,8 +926,15 @@ export const getBranchComparison = async (req: AuthRequest, res: Response) => {
       let bMeta: any = { id: 'NETWORK_AVG', name: 'Enterprise Network Average', code: 'NETWORK', city: 'All Locations' };
 
       if (!isNet) {
-        const [bRows]: any = await pool.query('SELECT id, name, code, city FROM imago_org_db.branches WHERE id = ?', [bId]);
-        if (bRows.length > 0) bMeta = bRows[0];
+        const matchedBranch = findBranchInList(orgBranches, bId);
+        if (matchedBranch) {
+          bMeta = {
+            id: matchedBranch.id,
+            name: matchedBranch.name,
+            code: matchedBranch.code,
+            city: matchedBranch.city
+          };
+        }
       }
 
       const whereClause = isNet ? '' : 'AND s.branch_id = ?';
@@ -1043,62 +1102,79 @@ export const getSalesAssociatesPerformance = async (req: AuthRequest, res: Respo
       targetBranchId = userBranchId;
     }
 
+    const authHeader = extractAuthHeader(req);
+    const [orgBranches, orgUsers] = await Promise.all([
+      fetchOrgBranches(authHeader),
+      fetchOrgUsers(authHeader)
+    ]);
+
     // Default to first active branch if still undefined or 'ALL'
     if (!targetBranchId || targetBranchId === 'ALL') {
-      const [firstBranch]: any = await pool.query('SELECT id FROM imago_org_db.branches LIMIT 1');
-      targetBranchId = firstBranch[0]?.id;
+      targetBranchId = orgBranches[0]?.id;
     }
 
     // Fetch branch info
-    const [bInfo]: any = await pool.query('SELECT id, name, code, city FROM imago_org_db.branches WHERE id = ?', [targetBranchId]);
-    const branchMeta = bInfo[0] || { id: targetBranchId, name: 'Showroom', code: '', city: '' };
+    const matchedBranchInfo = findBranchInList(orgBranches, targetBranchId);
+    const branchMeta = matchedBranchInfo
+      ? { id: matchedBranchInfo.id, name: matchedBranchInfo.name, code: matchedBranchInfo.code, city: matchedBranchInfo.city }
+      : { id: targetBranchId, name: 'Showroom', code: '', city: '' };
 
-    // Query associates of this specific showroom branch from org DB.
-    // Starting from imago_org_db.users ensures:
-    // 1. Only real, active staff from the SALES department assigned to THIS showroom appear.
-    // 2. People from other branches never leak into this showroom's telemetry.
-    // 3. Ghost / non-existent names (e.g. mock seed entries) are completely eliminated.
-    // 4. All active sales consultants assigned to this branch are visible, even if 0 walk-ins.
-    const [associateRows]: any = await pool.query(
+    // Query session telemetry per associate for this branch
+    const [sessionAggRows]: any = await pool.query(
       `SELECT 
-         u.id as employee_id,
-         u.full_name as employee_name,
-         u.employee_code as employee_code,
-         d.name as department_name,
+         s.assigned_employee_id as employee_id,
          COUNT(s.id) as handled_walkins,
          SUM(CASE WHEN s.status = 'CONVERTED' THEN 1 ELSE 0 END) as conversions,
          SUM(CASE WHEN s.status = 'LOST' THEN 1 ELSE 0 END) as lost_count,
-         ROUND(
-           CASE WHEN COUNT(s.id) > 0 
-           THEN (SUM(CASE WHEN s.status = 'CONVERTED' THEN 1 ELSE 0 END) / COUNT(s.id)) * 100 
-           ELSE 0 END, 1
-         ) as conversion_rate,
          COALESCE(SUM(c.invoice_amount), 0) as total_revenue,
-         ROUND(
-           CASE WHEN SUM(CASE WHEN s.status = 'CONVERTED' THEN 1 ELSE 0 END) > 0 
-           THEN COALESCE(SUM(c.invoice_amount), 0) / SUM(CASE WHEN s.status = 'CONVERTED' THEN 1 ELSE 0 END)
-           ELSE 0 END, 0
-         ) as avg_ticket,
          ROUND(AVG(CASE WHEN s.engaged_at IS NOT NULL THEN TIMESTAMPDIFF(SECOND, s.entered_at, s.engaged_at) / 60 ELSE NULL END), 1) as avg_greet_minutes,
          ROUND(
            CASE WHEN COUNT(CASE WHEN s.engaged_at IS NOT NULL THEN 1 ELSE NULL END) > 0
            THEN (SUM(CASE WHEN s.engaged_at IS NOT NULL AND TIMESTAMPDIFF(SECOND, s.entered_at, s.engaged_at) <= 180 THEN 1 ELSE 0 END) / COUNT(CASE WHEN s.engaged_at IS NOT NULL THEN 1 ELSE NULL END)) * 100
            ELSE 0 END, 1
          ) as fast_greet_pct
-       FROM imago_org_db.users u
-       INNER JOIN imago_org_db.departments d
-         ON u.department_id = d.id
-         AND d.code = 'SALES'
-       LEFT JOIN retail_walkin_sessions s
-         ON s.assigned_employee_id = u.id
-         AND s.branch_id = u.branch_id
-         AND s.entered_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+       FROM retail_walkin_sessions s
        LEFT JOIN retail_conversions c ON s.id = c.session_id
-       WHERE u.branch_id = ? AND u.is_active = 1
-       GROUP BY u.id, u.full_name, u.employee_code, d.name
-       ORDER BY conversions DESC, conversion_rate DESC, u.full_name ASC`,
-      [daysNum, targetBranchId]
+       WHERE s.branch_id = ?
+         AND s.entered_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+         AND s.assigned_employee_id IS NOT NULL
+       GROUP BY s.assigned_employee_id`,
+      [targetBranchId, daysNum]
     );
+    const aggByEmp = new Map<string, any>(sessionAggRows.map((r: any) => [String(r.employee_id), r]));
+    const branchSalesUsers = orgUsers.filter(
+      (u: any) =>
+        u.branch_id === targetBranchId &&
+        (u.is_active === 1 || u.is_active === true) &&
+        (!u.designation_title || String(u.designation_title).toLowerCase().includes('sales') || aggByEmp.has(String(u.id)))
+    );
+
+    const associateRows = branchSalesUsers
+      .map((u: any) => {
+        const agg = aggByEmp.get(String(u.id)) || {};
+        const handled = Number(agg.handled_walkins) || 0;
+        const conversions = Number(agg.conversions) || 0;
+        const totalRevenue = Number(agg.total_revenue) || 0;
+        return {
+          employee_id: u.id,
+          employee_name: u.full_name,
+          employee_code: u.employee_code,
+          department_name: u.designation_title || 'Sales',
+          handled_walkins: handled,
+          conversions,
+          lost_count: Number(agg.lost_count) || 0,
+          conversion_rate: handled > 0 ? Number(((conversions / handled) * 100).toFixed(1)) : 0,
+          total_revenue: totalRevenue,
+          avg_ticket: conversions > 0 ? Math.round(totalRevenue / conversions) : 0,
+          avg_greet_minutes: agg.avg_greet_minutes !== null && agg.avg_greet_minutes !== undefined ? Number(agg.avg_greet_minutes) : null,
+          fast_greet_pct: Number(agg.fast_greet_pct) || 0
+        };
+      })
+      .sort((a: any, b: any) =>
+        b.conversions - a.conversions ||
+        b.conversion_rate - a.conversion_rate ||
+        String(a.employee_name || '').localeCompare(String(b.employee_name || ''))
+      );
 
     // Compute store benchmark
     const totalHandled = associateRows.reduce((a: number, r: any) => a + Number(r.handled_walkins), 0);
@@ -1204,13 +1280,11 @@ export const getWalkoutReasonDrillDown = async (req: AuthRequest, res: Response)
         s.exited_at,
         s.primary_category_name,
         s.assigned_employee_name,
-        b.name as branch_name,
-        b.code as branch_code
+        s.branch_id as session_branch_id
       FROM retail_lost_opportunities l
       JOIN retail_reason_taxonomies t ON l.taxonomy_id = t.id
       LEFT JOIN retail_walkin_sessions s ON l.session_id = s.id
       LEFT JOIN retail_product_master p ON l.product_id = p.id
-      LEFT JOIN imago_org_db.branches b ON (l.branch_id = b.id OR s.branch_id = b.id)
       WHERE 1=1
     `;
     const params: any[] = [];
@@ -1243,7 +1317,18 @@ export const getWalkoutReasonDrillDown = async (req: AuthRequest, res: Response)
 
     query += ' ORDER BY l.logged_at DESC LIMIT 100';
 
-    const [rows]: any = await pool.query(query, params);
+    const [[rawRows], orgBranches]: any = await Promise.all([
+      pool.query(query, params),
+      fetchOrgBranches(extractAuthHeader(req))
+    ]);
+    const rows = rawRows.map((r: any) => {
+      const br = findBranchInList(orgBranches, r.branch_id) || findBranchInList(orgBranches, r.session_branch_id);
+      return {
+        ...r,
+        branch_name: br?.name || null,
+        branch_code: br?.code || null
+      };
+    });
 
     const totalLost = rows.length;
     const totalBudget = rows.reduce((acc: number, r: any) => acc + (Number(r.customer_budget) || Number(r.quoted_price) || 0), 0);
@@ -1298,7 +1383,8 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
 
     const whereSql = conditions.join(' AND ');
 
-    const [sessionRows]: any = await pool.query(
+    const orgBranches = await fetchOrgBranches(extractAuthHeader(req));
+    const [rawSessionRows]: any = await pool.query(
       `SELECT
          s.id,
          s.session_number,
@@ -1310,10 +1396,7 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
          s.accepted_at,
          s.checkout_initiated_at,
          s.exited_at,
-         COALESCE(b.id, s.branch_id) as branch_id,
-         COALESCE(b.code, s.branch_id) as branch_code,
-         COALESCE(b.name, s.branch_id) as branch_name,
-         COALESCE(b.city, '') as city,
+         s.branch_id,
          CASE WHEN s.entered_at IS NOT NULL AND s.engaged_at IS NOT NULL AND s.engaged_at >= s.entered_at
               THEN TIMESTAMPDIFF(SECOND, s.entered_at, s.engaged_at) ELSE NULL END as entry_to_assign_sec,
          CASE WHEN s.engaged_at IS NOT NULL AND s.accepted_at IS NOT NULL AND s.accepted_at >= s.engaged_at
@@ -1333,11 +1416,20 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
            TIMESTAMPDIFF(SECOND, s.entered_at, COALESCE(s.exited_at, NOW()))
          ) as total_sec
        FROM retail_walkin_sessions s
-       LEFT JOIN imago_org_db.branches b ON (s.branch_id = b.id OR s.branch_id = b.code)
        WHERE ${whereSql}
        ORDER BY s.entered_at DESC`,
       params
     );
+    const sessionRows = rawSessionRows.map((r: any) => {
+      const br = findBranchInList(orgBranches, r.branch_id);
+      return {
+        ...r,
+        branch_id: br?.id || r.branch_id,
+        branch_code: br?.code || r.branch_id,
+        branch_name: br?.name || r.branch_id,
+        city: br?.city || ''
+      };
+    });
 
     const calcAvg = (vals: Array<number | null | undefined>): number | null => {
       const valid = vals.filter((v): v is number => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) >= 0).map(Number);
@@ -1423,24 +1515,30 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
     ]);
 
     // Consecutive event transitions from retail_session_timeline (computed safely with LAG)
-    const [timelineRows]: any = await pool.query(
+    const [rawTimelineRows]: any = await pool.query(
       `SELECT
          ev.session_id,
          ev.from_status,
          ev.to_status,
          ev.notes,
          ev.created_at,
-         COALESCE(b.code, s.branch_id) as branch_code,
-         COALESCE(b.name, s.branch_id) as branch_name,
+         s.branch_id,
          LAG(ev.created_at) OVER (PARTITION BY ev.session_id ORDER BY ev.created_at ASC, ev.id ASC) as prev_event_at,
          LAG(ev.to_status) OVER (PARTITION BY ev.session_id ORDER BY ev.created_at ASC, ev.id ASC) as prev_to_status
        FROM retail_session_timeline ev
        JOIN retail_walkin_sessions s ON ev.session_id = s.id
-       LEFT JOIN imago_org_db.branches b ON (s.branch_id = b.id OR s.branch_id = b.code)
        WHERE ${whereSql}
        ORDER BY ev.session_id, ev.created_at ASC`,
       params
     );
+    const timelineRows = rawTimelineRows.map((ev: any) => {
+      const br = findBranchInList(orgBranches, ev.branch_id);
+      return {
+        ...ev,
+        branch_code: br?.code || ev.branch_id,
+        branch_name: br?.name || ev.branch_id
+      };
+    });
 
     const transitionBuckets = new Map<string, {
       from_stage: string;

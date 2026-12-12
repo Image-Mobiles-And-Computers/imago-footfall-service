@@ -1,6 +1,19 @@
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { emitFinanceEvent } from '@image-mobiles-and-computers/event-bus';
+import {
+  fetchOrgBranches,
+  fetchOrgUsers,
+  fetchInventorySkus,
+  fetchInventorySerializedItems,
+  fetchHrEmployees,
+  fetchHrBrands,
+  fetchHrShifts,
+  fetchPosTransactions,
+  findBranchInList,
+  findUserInList,
+  emitDomainEvent
+} from '../../utils/serviceClients';
 
 export interface BranchTargetDTO {
   id?: string;
@@ -290,12 +303,9 @@ export class SalesCommandService {
   async resolveShowroomBranchFilter(branchId?: string | null): Promise<string | null> {
     if (!branchId || branchId === 'ALL' || branchId.trim() === '') return null;
     try {
-      const [rows]: any = await pool.query(
-        `SELECT id, code, type FROM imago_org_db.branches WHERE id = ? OR code = ? LIMIT 1`,
-        [branchId, branchId]
-      );
-      if (!rows || rows.length === 0) return null;
-      const b = rows[0];
+      const branches = await fetchOrgBranches();
+      const b = findBranchInList(branches, branchId);
+      if (!b) return null;
       const bType = String(b.type || '').toUpperCase();
       if (bType !== 'SHOWROOM' && bType !== 'SERVICE_CENTER') {
         return null; // Head Office / HQ / Warehouse -> show enterprise retail network
@@ -402,47 +412,56 @@ export class SalesCommandService {
   }
 
   /**
-   * Fetch real canonical branches from imago_org_db.branches joined with ho_sales_targets.
+   * Fetch real canonical branches from org service joined with ho_sales_targets.
    * When a month has no explicit target row yet, inherits each branch's latest configured target template
    * so showroom quotas never collapse to arbitrary defaults.
    */
   async getBranchTargets(fiscalMonth: string = '2026-10'): Promise<BranchTargetDTO[]> {
     const isAll = !fiscalMonth || fiscalMonth.toUpperCase() === 'ALL';
-    const lookupMonth = isAll ? '' : fiscalMonth;
-    const [rows]: any = await pool.query(
-      `SELECT 
-         b.id AS branch_id,
-         b.name AS branch_name,
-         b.code AS branch_code,
-         b.type AS branch_type,
-         CONCAT(b.city, ', ', b.state) AS region,
-         COALESCE(t.id, t_latest.id, CONCAT('tgt-', LOWER(b.code), '-', REPLACE(?, '-', ''))) AS id,
-         ? AS fiscal_month,
-         COALESCE(t.brand_name, t_latest.brand_name, 'Multi-Brand') AS brand_name,
-         COALESCE(t.category_name, t_latest.category_name, 'Smartphones') AS category_name,
-         CAST(COALESCE(t.target_revenue, t_latest.target_revenue, 50000000.00) AS DOUBLE) AS target_revenue,
-         COALESCE(t.target_unit_volume, t_latest.target_unit_volume, 2200) AS target_unit_volume,
-         CAST(COALESCE(t.min_gross_margin_percent, t_latest.min_gross_margin_percent, 6.50) AS DOUBLE) AS min_gross_margin_percent,
-         CAST(COALESCE(t.care_attach_percent, t_latest.care_attach_percent, 22.00) AS DOUBLE) AS care_attach_percent,
-         COALESCE(t.created_at, t_latest.created_at) AS created_at,
-         COALESCE(t.updated_at, t_latest.updated_at) AS updated_at
-       FROM imago_org_db.branches b
-       LEFT JOIN imago_footfall_db.ho_sales_targets t 
-         ON b.id = t.branch_id AND t.fiscal_month = ?
-       LEFT JOIN imago_footfall_db.ho_sales_targets t_latest
-         ON t_latest.id = (
-           SELECT t2.id
-           FROM imago_footfall_db.ho_sales_targets t2
-           WHERE t2.branch_id = b.id
-           ORDER BY t2.fiscal_month DESC, t2.updated_at DESC
-           LIMIT 1
-         )
-       WHERE b.is_active = 1 AND b.type IN ('SHOWROOM', 'SERVICE_CENTER')
-       ORDER BY b.type DESC, b.name ASC`,
-      [fiscalMonth || 'ALL', fiscalMonth || 'ALL', lookupMonth]
-    );
+    const targetMonthLabel = fiscalMonth || 'ALL';
+    const [branches, [allTargets]]: any = await Promise.all([
+      fetchOrgBranches(),
+      pool.query(
+        `SELECT * FROM imago_footfall_db.ho_sales_targets ORDER BY fiscal_month DESC, updated_at DESC`
+      )
+    ]);
 
-    return rows;
+    const targetsByBranch = new Map<string, any[]>();
+    for (const t of allTargets || []) {
+      const arr = targetsByBranch.get(t.branch_id) || [];
+      arr.push(t);
+      targetsByBranch.set(t.branch_id, arr);
+    }
+
+    return branches
+      .filter((b: any) => (b.is_active === 1 || b.is_active === true) && ['SHOWROOM', 'SERVICE_CENTER'].includes(String(b.type || '').toUpperCase()))
+      .sort((a: any, b: any) =>
+        String(b.type || '').localeCompare(String(a.type || '')) ||
+        String(a.name || '').localeCompare(String(b.name || ''))
+      )
+      .map((b: any) => {
+        const bTargets = targetsByBranch.get(b.id) || [];
+        const t = !isAll ? bTargets.find((r: any) => r.fiscal_month === fiscalMonth) : null;
+        const tLatest = bTargets[0] || null;
+        const picked = t || tLatest;
+        return {
+          branch_id: b.id,
+          branch_name: b.name,
+          branch_code: b.code,
+          branch_type: b.type,
+          region: `${b.city || ''}, ${b.state || ''}`,
+          id: picked?.id || `tgt-${String(b.code || '').toLowerCase()}-${targetMonthLabel.replace(/-/g, '')}`,
+          fiscal_month: targetMonthLabel,
+          brand_name: picked?.brand_name || 'Multi-Brand',
+          category_name: picked?.category_name || 'Smartphones',
+          target_revenue: Number(picked?.target_revenue ?? 50000000.00),
+          target_unit_volume: Number(picked?.target_unit_volume ?? 2200),
+          min_gross_margin_percent: Number(picked?.min_gross_margin_percent ?? 6.50),
+          care_attach_percent: Number(picked?.care_attach_percent ?? 22.00),
+          created_at: picked?.created_at || null,
+          updated_at: picked?.updated_at || null
+        };
+      });
   }
 
   /**
@@ -635,36 +654,39 @@ export class SalesCommandService {
     }
 
     // 2. Query recent authentic POS conversions across retail stores (up to 100 for branch filtering)
-    const [recentConvRows]: any = await pool.query(
-      `SELECT 
-         rc.id,
-         rc.branch_id,
-         b.name as branch_name,
-         b.code as branch_code,
-         rc.invoice_number,
-         CAST(rc.invoice_amount AS DOUBLE) as invoice_amount,
-         rc.payment_method,
-         rc.sales_employee_name,
-         rc.converted_at
-       FROM retail_conversions rc
-       LEFT JOIN imago_org_db.branches b ON rc.branch_id = b.id
-       WHERE ${monthWhereRcClause} ${branchWhereRcClause}
-       ORDER BY rc.converted_at DESC
-       LIMIT 100`,
-      baseParams
-    );
+    const [[recentConvRows], orgBranches]: any = await Promise.all([
+      pool.query(
+        `SELECT 
+           rc.id,
+           rc.branch_id,
+           rc.invoice_number,
+           CAST(rc.invoice_amount AS DOUBLE) as invoice_amount,
+           rc.payment_method,
+           rc.sales_employee_name,
+           rc.converted_at
+         FROM retail_conversions rc
+         WHERE ${monthWhereRcClause} ${branchWhereRcClause}
+         ORDER BY rc.converted_at DESC
+         LIMIT 100`,
+        baseParams
+      ),
+      fetchOrgBranches()
+    ]);
 
-    const recentConversions: RetailConversionItemDTO[] = (recentConvRows || []).map((r: any) => ({
-      id: r.id,
-      branch_id: r.branch_id,
-      branch_name: r.branch_name || 'Retail Showroom',
-      branch_code: r.branch_code || 'BR-SH',
-      invoice_number: r.invoice_number,
-      invoice_amount: Number(r.invoice_amount) || 0,
-      payment_method: r.payment_method || 'UPI',
-      sales_employee_name: r.sales_employee_name || 'Sales Staff',
-      converted_at: r.converted_at ? new Date(r.converted_at).toISOString() : new Date().toISOString()
-    }));
+    const recentConversions: RetailConversionItemDTO[] = (recentConvRows || []).map((r: any) => {
+      const br = findBranchInList(orgBranches, r.branch_id);
+      return {
+        id: r.id,
+        branch_id: r.branch_id,
+        branch_name: br?.name || 'Retail Showroom',
+        branch_code: br?.code || 'BR-SH',
+        invoice_number: r.invoice_number,
+        invoice_amount: Number(r.invoice_amount) || 0,
+        payment_method: r.payment_method || 'UPI',
+        sales_employee_name: r.sales_employee_name || 'Sales Staff',
+        converted_at: r.converted_at ? new Date(r.converted_at).toISOString() : new Date().toISOString()
+      };
+    });
 
     let totalNetworkSales = 0;
     let totalNetworkTarget = 0;
@@ -1005,13 +1027,11 @@ export class SalesCommandService {
       );
       console.log(`[SalesCommandService] ✅ Live MTD Sales updated for branch ${targetBranchId}: +₹${invoiceAmount} -> ₹${newRev} (${pacingRounded}% pacing)`);
     } else {
-      // Find branch details from imago_org_db
-      const [bRows]: any = await db.query(
-        `SELECT name, code FROM imago_org_db.branches WHERE id = ?`,
-        [targetBranchId]
-      );
-      const branchName = bRows[0]?.name || 'Retail Showroom';
-      const branchCode = bRows[0]?.code || 'BR-SH';
+      // Find branch details from org service
+      const orgBranches = await fetchOrgBranches();
+      const matchedBranch = findBranchInList(orgBranches, targetBranchId);
+      const branchName = matchedBranch?.name || 'Retail Showroom';
+      const branchCode = matchedBranch?.code || 'BR-SH';
       const defaultTarget = 50000000.00;
       const targetRunRate = defaultTarget * elapsedRatio;
       const pacing = Math.round((Number(invoiceAmount) / targetRunRate) * 100);
@@ -1148,69 +1168,105 @@ export class SalesCommandService {
     }
     const brandToken = targetBrandName.trim().split(/\s+/)[0].toLowerCase();
 
+    const [hrEmployees, orgUsers, orgBranches, posTxns, skus, serialItems] = await Promise.all([
+      fetchHrEmployees(),
+      fetchOrgUsers(),
+      fetchOrgBranches(),
+      fetchPosTransactions({ startDate, endDate, limit: '500' }),
+      fetchInventorySkus(),
+      fetchInventorySerializedItems()
+    ]);
+
+    const empByAnyId = new Map<string, any>();
+    for (const e of hrEmployees) {
+      if (e.id) empByAnyId.set(String(e.id), e);
+      if (e.user_id) empByAnyId.set(String(e.user_id), e);
+      if (e.employee_code) empByAnyId.set(String(e.employee_code), e);
+    }
+    const userById = new Map<string, any>(orgUsers.map((u: any) => [String(u.id), u]));
+    const branchByKey = new Map<string, any>();
+    for (const b of orgBranches) {
+      if (b.id) branchByKey.set(String(b.id), b);
+      if (b.code) branchByKey.set(String(b.code), b);
+    }
+    const skuByKey = new Map<string, any>();
+    for (const s of skus) {
+      if (s.sku_code) skuByKey.set(String(s.sku_code), s);
+      if (s.sku_id) skuByKey.set(String(s.sku_id), s);
+    }
+    const serialByKey = new Map<string, any>();
+    for (const si of serialItems) {
+      if (si.imei_1) serialByKey.set(String(si.imei_1), si);
+      if (si.serial_no) serialByKey.set(String(si.serial_no), si);
+      if (si.serial_or_imei) serialByKey.set(String(si.serial_or_imei), si);
+    }
+
     // Resolve target employee aliases if employeeId was passed
     let targetEmp: any = null;
     if (params.employeeId) {
-      const [eRows]: any = await pool.query(
-        `SELECT e.id, e.user_id, e.employee_code, COALESCE(u.full_name, e.employee_code) AS full_name
-         FROM imago_hr_db.hr_employees e
-         LEFT JOIN imago_iam_db.users u ON u.id = e.user_id
-         WHERE e.id = ? OR e.user_id = ? OR e.employee_code = ?
-         LIMIT 1`,
-        [params.employeeId, params.employeeId, params.employeeId]
-      );
-      targetEmp = eRows[0] || { id: params.employeeId, user_id: params.employeeId, employee_code: params.employeeId, full_name: '' };
+      const e = empByAnyId.get(String(params.employeeId));
+      const u = e?.user_id ? userById.get(String(e.user_id)) : userById.get(String(params.employeeId));
+      targetEmp = e
+        ? { id: e.id, user_id: e.user_id, employee_code: e.employee_code, full_name: e.full_name || u?.full_name || e.employee_code }
+        : { id: params.employeeId, user_id: params.employeeId, employee_code: params.employeeId, full_name: u?.full_name || '' };
     }
 
-    const [rawRows]: any = await pool.query(
-      `SELECT
-         t.transaction_id,
-         t.transaction_number,
-         t.invoice_number,
-         t.created_at AS invoiced_at,
-         t.branch_id AS branch_code,
-         COALESCE(br.name, t.branch_id) AS branch_name,
-         t.customer_name,
-         t.customer_phone,
-         t.net_payable AS invoice_total,
-         COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id, t.cashier_user_id) AS rep_id,
-         COALESCE(u.full_name, rc.sales_employee_name, emp.employee_code, t.sales_executive_id, 'Store Associate') AS promoter_name,
-         emp.employee_code AS promoter_code,
-         ti.item_id,
-         ti.sku_code,
-         ti.product_name,
-         ti.scanned_serial_or_imei AS serial_or_imei,
-         ti.tracking_type,
-         ti.quantity,
-         (ti.unit_price_excl_tax * ti.quantity) AS taxable_value,
-         (ti.cgst_amount + ti.sgst_amount + ti.igst_amount) AS gst_amount,
-         ti.line_total,
-         COALESCE(sku.brand_name, rc.brand_name, '') AS resolved_brand_name,
-         rc.brand_id AS conversion_brand_id,
-         si.status AS inventory_status,
-         ws.session_number AS walkin_session_number
-       FROM imago_pos_db.pos_transactions t
-       JOIN imago_pos_db.pos_transaction_items ti ON ti.transaction_id = t.transaction_id
-       LEFT JOIN imago_inventory_db.inv_catalog_skus sku ON (sku.sku_code = ti.sku_code OR sku.sku_id = ti.sku_id)
-       LEFT JOIN imago_inventory_db.inv_serialized_items si
-         ON (ti.scanned_serial_or_imei IS NOT NULL AND ti.scanned_serial_or_imei != ''
-             AND (si.imei_1 = ti.scanned_serial_or_imei OR si.serial_no = ti.scanned_serial_or_imei))
-       LEFT JOIN retail_conversions rc ON (rc.pos_transaction_id = t.transaction_id OR rc.invoice_number = t.invoice_number)
-       LEFT JOIN retail_walkin_sessions ws ON ws.id = COALESCE(t.footfall_session_id, rc.session_id)
-       LEFT JOIN imago_org_db.branches br ON (br.code = t.branch_id OR br.id = t.branch_id)
-       LEFT JOIN imago_hr_db.hr_employees emp
-         ON (emp.id = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id)
-             OR emp.user_id = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id)
-             OR emp.employee_code = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id))
-       LEFT JOIN imago_iam_db.users u ON (u.id = emp.user_id OR u.id = COALESCE(ti.sales_executive_id, t.sales_executive_id, rc.sales_employee_id))
-       WHERE t.transaction_type = 'SALE'
-         AND t.transaction_status = 'COMPLETED'
-         AND t.created_at BETWEEN ? AND ?
-         AND COALESCE(ti.sku_code, '') NOT LIKE 'SRV-%'
-         AND COALESCE(ti.sku_code, '') NOT LIKE 'PART-%'
-       ORDER BY t.created_at DESC`,
-      [startDate, endDate]
+    // Load local retail_conversions & retail_walkin_sessions for enrichment
+    const [convRows]: any = await pool.query(
+      `SELECT rc.*, ws.session_number AS walkin_session_number
+       FROM retail_conversions rc
+       LEFT JOIN retail_walkin_sessions ws ON ws.id = rc.session_id`
     );
+    const convByTxnId = new Map<string, any>();
+    const convByInvoice = new Map<string, any>();
+    for (const rc of convRows || []) {
+      if (rc.pos_transaction_id) convByTxnId.set(String(rc.pos_transaction_id), rc);
+      if (rc.invoice_number) convByInvoice.set(String(rc.invoice_number), rc);
+    }
+
+    const rawRows: any[] = [];
+    for (const t of posTxns) {
+      if (t.transaction_type !== 'SALE' || t.transaction_status !== 'COMPLETED') continue;
+      const rc = convByTxnId.get(String(t.transaction_id)) || convByInvoice.get(String(t.invoice_number));
+      const br = branchByKey.get(String(t.branch_id));
+      for (const ti of t.items || []) {
+        const skuCode = String(ti.sku_code || '');
+        if (skuCode.startsWith('SRV-') || skuCode.startsWith('PART-')) continue;
+        const repId = ti.sales_executive_id || t.sales_executive_id || rc?.sales_employee_id || t.cashier_user_id;
+        const emp = repId ? empByAnyId.get(String(repId)) : null;
+        const u = emp?.user_id ? userById.get(String(emp.user_id)) : repId ? userById.get(String(repId)) : null;
+        const sku = skuByKey.get(skuCode) || skuByKey.get(String(ti.sku_id || ''));
+        const serial = ti.scanned_serial_or_imei ? serialByKey.get(String(ti.scanned_serial_or_imei)) : null;
+        rawRows.push({
+          transaction_id: t.transaction_id,
+          transaction_number: t.transaction_number,
+          invoice_number: t.invoice_number,
+          invoiced_at: t.created_at,
+          branch_code: t.branch_id,
+          branch_name: br?.name || t.branch_id,
+          customer_name: t.customer_name,
+          customer_phone: t.customer_phone,
+          invoice_total: t.net_payable,
+          rep_id: repId,
+          promoter_name: u?.full_name || rc?.sales_employee_name || emp?.employee_code || t.sales_executive_id || 'Store Associate',
+          promoter_code: emp?.employee_code || null,
+          item_id: ti.item_id,
+          sku_code: ti.sku_code,
+          product_name: ti.product_name,
+          serial_or_imei: ti.scanned_serial_or_imei,
+          tracking_type: ti.tracking_type,
+          quantity: ti.quantity,
+          taxable_value: Number(ti.unit_price_excl_tax || 0) * Number(ti.quantity || 1),
+          gst_amount: Number(ti.cgst_amount || 0) + Number(ti.sgst_amount || 0) + Number(ti.igst_amount || 0),
+          line_total: ti.line_total,
+          resolved_brand_name: sku?.brand_name || rc?.brand_name || '',
+          conversion_brand_id: rc?.brand_id || null,
+          inventory_status: serial?.status || null,
+          walkin_session_number: rc?.walkin_session_number || null
+        });
+      }
+    }
+    rawRows.sort((a, b) => new Date(b.invoiced_at).getTime() - new Date(a.invoiced_at).getTime());
 
     const matchesBrand = (r: any) => {
       if (!params.brandId && !brandToken) return true;
@@ -1293,7 +1349,7 @@ export class SalesCommandService {
 
     const [allBrands]: any = await pool.query(`SELECT id, code, name FROM retail_brand_master`);
 
-    // 1. Live Quarterly Purchase Volume (Sell-In) directly from imago_inventory_db.inv_purchase_orders + inv_po_line_items
+    // 1. Live Quarterly Purchase Volume (Sell-In) directly from inventory purchase orders + line items
     const poStatsByBrandId: Record<string, {
       poIds: Set<string>;
       subtotalExclTax: number;
@@ -1533,97 +1589,129 @@ export class SalesCommandService {
   /**
    * Fetch in-store brand promoter productivity & subsidy protection monitor.
    * Authoritative Source of Truth:
-   *   1. imago_hr_db.hr_employees (ACTIVE + BRAND_PROMOTER + valid brand_partner_id)
-   *   2. imago_hr_db.hr_brand_partners (ACTIVE OEM partner with retail_brand_id)
-   *   3. imago_org_db.branches (SHOWROOM retail facilities only)
-   *   4. STRICT INNER JOIN ho_brand_oem_contracts (active OEM Manufacturer Agreement required —
+   *   1. HR employees (ACTIVE + BRAND_PROMOTER + valid brand_partner_id)
+   *   2. HR brand partners (ACTIVE OEM partner with retail_brand_id)
+   *   3. Org branches (SHOWROOM retail facilities only)
+   *   4. STRICT JOIN ho_brand_oem_contracts (active OEM Manufacturer Agreement required —
    *      uncontracted brands such as Sony can never appear in Subsidy Protection tabs)
    */
   async getPromoterProductivity(branchId?: string, fiscalQuarter?: string): Promise<any> {
     const scopedBranchId = await this.resolveShowroomBranchFilter(branchId);
-    const branchFilter = scopedBranchId ? 'AND he.branch_id = ?' : '';
 
     const now = new Date();
     const currentQtr = fiscalQuarter || `${now.getFullYear()}-Q${Math.floor(now.getMonth() / 3) + 1}`;
     const totalDaysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
     const daysRemaining = Math.max(0, totalDaysInMonth - now.getDate());
 
-    const params: any[] = [currentQtr];
-    if (scopedBranchId) params.push(scopedBranchId);
+    const [
+      hrEmployees,
+      hrBrands,
+      hrShifts,
+      orgBranches,
+      orgUsers,
+      [contractRows],
+      [brandMasterRows],
+      [floorStatusRows],
+      [specialistRows],
+      [conversionRows]
+    ]: any = await Promise.all([
+      fetchHrEmployees(),
+      fetchHrBrands(),
+      fetchHrShifts(),
+      fetchOrgBranches(),
+      fetchOrgUsers(),
+      pool.query(
+        `SELECT c1.*
+         FROM ho_brand_oem_contracts c1
+         WHERE c1.is_active = 1
+           AND c1.id = (
+             SELECT c2.id
+             FROM ho_brand_oem_contracts c2
+             WHERE c2.brand_id = c1.brand_id AND c2.is_active = 1
+             ORDER BY (c2.fiscal_quarter = ?) DESC, c2.fiscal_quarter DESC, c2.id DESC
+             LIMIT 1
+           )`,
+        [currentQtr]
+      ),
+      pool.query(`SELECT id, name, brand_color FROM retail_brand_master`),
+      pool.query(`SELECT employee_id, current_status FROM retail_staff_floor_status`),
+      pool.query(`SELECT * FROM retail_brand_specialist_assignments WHERE is_active = 1`),
+      pool.query(`SELECT sales_employee_id, brand_id, brand_name, invoice_amount, has_warranty_attach FROM retail_conversions`)
+    ]);
 
-    const [rows]: any = await pool.query(`
-      SELECT 
-        COALESCE(sa.id, he.id) as assignment_id,
-        COALESCE(he.user_id, he.id) as employee_id,
-        he.employee_code,
-        COALESCE(u.full_name, uo.full_name, sa.employee_name, he.employee_code) as employee_name,
-        he.branch_id,
-        b.name as branch_name,
-        COALESCE(b.code, '') as branch_code,
-        bp.retail_brand_id as brand_id,
-        COALESCE(rbm.name, bp.brand_name) as brand_name,
-        rbm.brand_color,
-        'BRAND_PROMOTER' as specialist_type,
-        COALESCE(NULLIF(c.promoter_min_units_threshold, 0), NULLIF(bp.min_units_threshold, 0), NULLIF(sa.monthly_target_units, 0), 25) as monthly_target_units,
-        COALESCE(NULLIF(c.promoter_subsidy_amount_per_rep, 0), NULLIF(bp.monthly_base_subsidy, 0), NULLIF(sa.monthly_subsidy_amount, 0), 28000) as monthly_subsidy_amount,
-        COALESCE(sa.is_paging_enabled, 1) as is_paging_enabled,
-        COALESCE(s.name, 'General Showroom Shift') as shift_name,
-        COALESCE(CONCAT(TIME_FORMAT(s.start_time, '%H:%i'), ' - ', TIME_FORMAT(s.end_time, '%H:%i')), '10:00 - 19:00') as shift_timings,
-        COALESCE(fs.current_status, 'AVAILABLE') as floor_status,
-        COUNT(rc.id) as units_sold_mtd,
-        COALESCE(SUM(rc.invoice_amount), 0) as revenue_mtd,
-        COALESCE(SUM(rc.has_warranty_attach), 0) as care_units_mtd,
-        c.id as oem_contract_id,
-        c.brand_name as oem_contract_name,
-        c.rebate_percentage,
-        c.rebate_structure_type,
-        c.promoter_min_units_threshold,
-        c.promoter_subsidy_amount_per_rep
-      FROM imago_hr_db.hr_employees he
-      INNER JOIN imago_hr_db.hr_brand_partners bp
-        ON he.brand_partner_id = bp.id
-        AND bp.is_active = 1
-        AND bp.retail_brand_id IS NOT NULL
-      INNER JOIN imago_org_db.branches b
-        ON b.id = he.branch_id
-        AND b.type = 'SHOWROOM'
-      INNER JOIN (
-        SELECT c1.*
-        FROM ho_brand_oem_contracts c1
-        WHERE c1.is_active = 1
-          AND c1.id = (
-            SELECT c2.id
-            FROM ho_brand_oem_contracts c2
-            WHERE c2.brand_id = c1.brand_id AND c2.is_active = 1
-            ORDER BY (c2.fiscal_quarter = ?) DESC, c2.fiscal_quarter DESC, c2.id DESC
-            LIMIT 1
-          )
-      ) c ON c.brand_id = bp.retail_brand_id
-      LEFT JOIN retail_brand_master rbm ON rbm.id = bp.retail_brand_id
-      LEFT JOIN imago_iam_db.users u ON u.id = he.user_id
-      LEFT JOIN imago_org_db.users uo ON uo.id = he.user_id
-      LEFT JOIN imago_hr_db.hr_shifts s ON he.shift_id = s.id
-      LEFT JOIN retail_staff_floor_status fs ON fs.employee_id = COALESCE(he.user_id, he.id)
-      LEFT JOIN retail_brand_specialist_assignments sa
-        ON sa.employee_id = COALESCE(he.user_id, he.id) AND sa.is_active = 1
-      LEFT JOIN retail_conversions rc ON (
-        rc.sales_employee_id = COALESCE(he.user_id, he.id)
-        AND (rc.brand_id = bp.retail_brand_id OR rc.brand_name LIKE CONCAT('%', COALESCE(rbm.name, bp.brand_name), '%'))
-      )
-      WHERE he.status = 'ACTIVE'
-        AND he.employment_type = 'BRAND_PROMOTER'
-        ${branchFilter}
-      GROUP BY
-        COALESCE(sa.id, he.id), COALESCE(he.user_id, he.id), he.employee_code,
-        COALESCE(u.full_name, uo.full_name, sa.employee_name, he.employee_code),
-        he.branch_id, b.name, b.code, bp.retail_brand_id,
-        COALESCE(rbm.name, bp.brand_name), rbm.brand_color,
-        c.promoter_min_units_threshold, bp.min_units_threshold, sa.monthly_target_units,
-        c.promoter_subsidy_amount_per_rep, bp.monthly_base_subsidy, sa.monthly_subsidy_amount,
-        sa.is_paging_enabled, s.name, s.start_time, s.end_time, fs.current_status,
-        c.id, c.brand_name, c.rebate_percentage, c.rebate_structure_type
-      ORDER BY units_sold_mtd DESC, employee_name ASC
-    `, params);
+    const branchById = new Map<string, any>(orgBranches.map((b: any) => [String(b.id), b]));
+    const userById = new Map<string, any>(orgUsers.map((u: any) => [String(u.id), u]));
+    const brandPartnerById = new Map<string, any>(hrBrands.map((bp: any) => [String(bp.id), bp]));
+    const shiftById = new Map<string, any>(hrShifts.map((s: any) => [String(s.id), s]));
+    const contractByBrandId = new Map<string, any>((contractRows || []).map((c: any) => [String(c.brand_id), c]));
+    const rbmById = new Map<string, any>((brandMasterRows || []).map((r: any) => [String(r.id), r]));
+    const floorByEmpId = new Map<string, string>((floorStatusRows || []).map((f: any) => [String(f.employee_id), f.current_status]));
+    const specialistByEmpId = new Map<string, any>((specialistRows || []).map((sa: any) => [String(sa.employee_id), sa]));
+
+    const rows: any[] = [];
+    for (const he of hrEmployees) {
+      if (he.status !== 'ACTIVE' || he.employment_type !== 'BRAND_PROMOTER') continue;
+      if (scopedBranchId && he.branch_id !== scopedBranchId) continue;
+
+      const bp = he.brand_partner_id ? brandPartnerById.get(String(he.brand_partner_id)) : null;
+      if (!bp || !bp.is_active || !bp.retail_brand_id) continue;
+
+      const b = branchById.get(String(he.branch_id));
+      if (!b || b.type !== 'SHOWROOM') continue;
+
+      const c = contractByBrandId.get(String(bp.retail_brand_id));
+      if (!c) continue;
+
+      const rbm = rbmById.get(String(bp.retail_brand_id));
+      const empId = he.user_id || he.id;
+      const sa = specialistByEmpId.get(String(empId));
+      const u = he.user_id ? userById.get(String(he.user_id)) : null;
+      const s = he.shift_id ? shiftById.get(String(he.shift_id)) : null;
+      const brandLabel = rbm?.name || bp.brand_name || '';
+
+      const matchingConvs = (conversionRows || []).filter((rc: any) =>
+        rc.sales_employee_id === empId &&
+        (rc.brand_id === bp.retail_brand_id || String(rc.brand_name || '').toLowerCase().includes(String(brandLabel).toLowerCase()))
+      );
+      const unitsSoldMtd = matchingConvs.length;
+      const revenueMtd = matchingConvs.reduce((acc: number, rc: any) => acc + Number(rc.invoice_amount || 0), 0);
+      const careUnitsMtd = matchingConvs.reduce((acc: number, rc: any) => acc + Number(rc.has_warranty_attach || 0), 0);
+
+      const shiftTimings = s?.start_time && s?.end_time
+        ? `${String(s.start_time).slice(0, 5)} - ${String(s.end_time).slice(0, 5)}`
+        : '10:00 - 19:00';
+
+      rows.push({
+        assignment_id: sa?.id || he.id,
+        employee_id: empId,
+        employee_code: he.employee_code,
+        employee_name: u?.full_name || he.full_name || sa?.employee_name || he.employee_code,
+        branch_id: he.branch_id,
+        branch_name: b.name,
+        branch_code: b.code || '',
+        brand_id: bp.retail_brand_id,
+        brand_name: brandLabel,
+        brand_color: rbm?.brand_color || null,
+        specialist_type: 'BRAND_PROMOTER',
+        monthly_target_units: Number(c.promoter_min_units_threshold) || Number(bp.min_units_threshold) || Number(sa?.monthly_target_units) || 25,
+        monthly_subsidy_amount: Number(c.promoter_subsidy_amount_per_rep) || Number(bp.monthly_base_subsidy) || Number(sa?.monthly_subsidy_amount) || 28000,
+        is_paging_enabled: sa?.is_paging_enabled ?? 1,
+        shift_name: s?.name || he.shift_name || 'General Showroom Shift',
+        shift_timings: shiftTimings,
+        floor_status: floorByEmpId.get(String(empId)) || 'AVAILABLE',
+        units_sold_mtd: unitsSoldMtd,
+        revenue_mtd: revenueMtd,
+        care_units_mtd: careUnitsMtd,
+        oem_contract_id: c.id,
+        oem_contract_name: c.brand_name,
+        rebate_percentage: c.rebate_percentage,
+        rebate_structure_type: c.rebate_structure_type,
+        promoter_min_units_threshold: c.promoter_min_units_threshold,
+        promoter_subsidy_amount_per_rep: c.promoter_subsidy_amount_per_rep
+      });
+    }
+
+    rows.sort((a: any, b: any) => (b.units_sold_mtd - a.units_sold_mtd) || String(a.employee_name).localeCompare(String(b.employee_name)));
 
     const promoters = rows.map((r: any) => {
       const units = Number(r.units_sold_mtd) || 0;
@@ -1804,18 +1892,14 @@ export class SalesCommandService {
       let branchName = payload.branch_name;
 
       if (!empName || !branchId) {
-        const [uRows]: any = await pool.query(
-          `SELECT u.full_name, u.employee_code, u.branch_id, b.name as branch_name
-           FROM imago_org_db.users u
-           LEFT JOIN imago_org_db.branches b ON u.branch_id = b.id
-           WHERE u.id = ?`,
-          [employeeId]
-        );
-        if (uRows.length > 0) {
-          empName = empName || uRows[0].full_name;
-          empCode = empCode || uRows[0].employee_code;
-          branchId = branchId || uRows[0].branch_id;
-          branchName = branchName || uRows[0].branch_name;
+        const [users, branches] = await Promise.all([fetchOrgUsers(), fetchOrgBranches()]);
+        const u = findUserInList(users, employeeId);
+        if (u) {
+          const br = findBranchInList(branches, u.branch_id);
+          empName = empName || u.full_name;
+          empCode = empCode || u.employee_code;
+          branchId = branchId || u.branch_id;
+          branchName = branchName || br?.name;
         }
       }
 
@@ -1839,39 +1923,13 @@ export class SalesCommandService {
       );
     }
 
-    // Synchronize imago_hr_db.hr_employees dynamically via hr_brand_partners lookup
-    try {
-      let hrPartnerId: string | null = null;
-      if (brandId || brandName) {
-        const [bpRows]: any = await pool.query(
-          `SELECT id FROM imago_hr_db.hr_brand_partners
-           WHERE is_active = 1
-             AND (id = ? OR retail_brand_id = ? OR LOWER(brand_name) LIKE CONCAT('%', LOWER(?), '%'))
-           LIMIT 1`,
-          [brandId || '', brandId || '', brandName || '']
-        );
-        if (bpRows.length > 0) {
-          hrPartnerId = bpRows[0].id;
-        }
-      }
-      if (hrPartnerId) {
-        await pool.query(
-          `UPDATE imago_hr_db.hr_employees
-           SET brand_partner_id = ?, employment_type = ?
-           WHERE user_id = ? OR id = ?`,
-          [hrPartnerId, specialistType === 'BRAND_PROMOTER' ? 'BRAND_PROMOTER' : 'FULL_TIME_INTERNAL', employeeId, employeeId]
-        );
-      } else if (specialistType !== 'BRAND_PROMOTER') {
-        await pool.query(
-          `UPDATE imago_hr_db.hr_employees
-           SET brand_partner_id = NULL, employment_type = 'FULL_TIME_INTERNAL'
-           WHERE user_id = ? OR id = ?`,
-          [employeeId, employeeId]
-        );
-      }
-    } catch (hrErr) {
-      console.warn('[SalesCommandService] Optional HR DB sync notice:', hrErr);
-    }
+    // Notify HR service of brand specialist assignment via domain event
+    emitDomainEvent('hr.employee.brand_specialist_assigned', {
+      employeeId,
+      brandId: brandId || null,
+      brandName: brandName || null,
+      specialistType
+    });
 
     const [updated]: any = await pool.query(
       'SELECT * FROM retail_brand_specialist_assignments WHERE employee_id = ?',
@@ -1932,7 +1990,7 @@ export class SalesCommandService {
       ]
     );
 
-    // Bi-directional SLA sync back to HR Brand Partners (imago_hr_db.hr_brand_partners)
+    // Bi-directional SLA sync back to HR Brand Partners
     try {
       await pool.query(
         `UPDATE \`imago_hr_db\`.\`hr_brand_partners\`
@@ -2012,7 +2070,7 @@ export class SalesCommandService {
     const [rows]: any = await pool.query(`SELECT * FROM ho_brand_oem_contracts WHERE id = ?`, [id]);
     const updatedRow = rows[0];
 
-    // Bi-directional SLA sync back to HR Brand Partners (imago_hr_db.hr_brand_partners)
+    // Bi-directional SLA sync back to HR Brand Partners
     if (updatedRow?.brand_id) {
       try {
         await pool.query(
@@ -2043,8 +2101,6 @@ export class SalesCommandService {
         w.id,
         w.session_number,
         w.branch_id,
-        COALESCE(b.name, 'Retail Showroom') as branch_name,
-        COALESCE(b.code, 'BR-SH') as branch_code,
         w.customer_name,
         w.customer_phone,
         w.customer_type,
@@ -2056,7 +2112,6 @@ export class SalesCommandService {
         (SELECT ticket_number FROM ho_price_exception_requests WHERE walkin_session_id = w.id AND status = 'PENDING' LIMIT 1) as pending_ticket_number,
         (SELECT authorization_code FROM ho_price_exception_requests WHERE walkin_session_id = w.id AND status = 'APPROVED' LIMIT 1) as approved_auth_code
       FROM retail_walkin_sessions w
-      LEFT JOIN imago_org_db.branches b ON w.branch_id = b.id
       WHERE w.status IN ('ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED')
     `;
     const params: any[] = [];
@@ -2065,8 +2120,18 @@ export class SalesCommandService {
       params.push(branchId);
     }
     query += ` ORDER BY w.entered_at DESC LIMIT 30`;
-    const [rows]: any = await pool.query(query, params);
-    return rows;
+    const [[rawRows], orgBranches]: any = await Promise.all([
+      pool.query(query, params),
+      fetchOrgBranches()
+    ]);
+    return rawRows.map((r: any) => {
+      const br = findBranchInList(orgBranches, r.branch_id);
+      return {
+        ...r,
+        branch_name: br?.name || 'Retail Showroom',
+        branch_code: br?.code || 'BR-SH'
+      };
+    });
   }
 
   /**
@@ -2077,16 +2142,14 @@ export class SalesCommandService {
     const ticketNumber = `DSC-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
 
     // Resolve branch UUID & Name (supports UUID or branch code e.g. BR-SH-INDIRA)
+    const orgBranches = await fetchOrgBranches();
     let resolvedBranchId = data.branch_id;
     let resolvedBranchName = 'Retail Showroom';
     if (data.branch_id && data.branch_id !== 'ALL') {
-      const [bRows]: any = await pool.query(
-        `SELECT id, name FROM imago_org_db.branches WHERE id = ? OR UPPER(code) = UPPER(?) LIMIT 1`,
-        [data.branch_id, data.branch_id]
-      );
-      if (bRows[0]) {
-        resolvedBranchId = bRows[0].id;
-        resolvedBranchName = bRows[0].name || resolvedBranchName;
+      const matchedBranch = findBranchInList(orgBranches, data.branch_id);
+      if (matchedBranch) {
+        resolvedBranchId = matchedBranch.id;
+        resolvedBranchName = matchedBranch.name || resolvedBranchName;
       }
     }
 
@@ -2124,11 +2187,8 @@ export class SalesCommandService {
 
     const effectiveBranchId = targetWalkin?.branch_id || resolvedBranchId;
     if (effectiveBranchId && (!resolvedBranchName || resolvedBranchName === 'Retail Showroom')) {
-      const [bRows]: any = await pool.query(
-        `SELECT name FROM imago_org_db.branches WHERE id = ? LIMIT 1`,
-        [effectiveBranchId]
-      );
-      if (bRows[0]?.name) resolvedBranchName = bRows[0].name;
+      const matchedEffectiveBranch = findBranchInList(orgBranches, effectiveBranchId);
+      if (matchedEffectiveBranch?.name) resolvedBranchName = matchedEffectiveBranch.name;
     }
 
     const effectiveWalkinId = targetWalkin?.id || null;
@@ -2148,14 +2208,13 @@ export class SalesCommandService {
 
     let resolvedProductSku = (data.product_sku || '').trim();
     if (!resolvedProductSku || resolvedProductSku === 'FLAGSHIP-DEVICE' || resolvedProductSku === 'FLAGSHIP-SKU') {
-      const [skuRows]: any = await pool.query(
-        `SELECT sku_code FROM imago_inventory_db.inv_catalog_skus
-         WHERE LOWER(model_name) = LOWER(?) OR LOWER(model_name) LIKE CONCAT('%', LOWER(?), '%')
-         LIMIT 1`,
-        [data.product_name, data.product_name]
-      );
-      if (skuRows?.[0]?.sku_code) {
-        resolvedProductSku = skuRows[0].sku_code;
+      const skus = await fetchInventorySkus(data.product_name);
+      const targetName = String(data.product_name || '').toLowerCase();
+      const matchedSku =
+        skus.find((s: any) => String(s.model_name || '').toLowerCase() === targetName) ||
+        skus.find((s: any) => String(s.model_name || '').toLowerCase().includes(targetName));
+      if (matchedSku?.sku_code) {
+        resolvedProductSku = matchedSku.sku_code;
       } else {
         resolvedProductSku = resolvedProductSku || 'FLAGSHIP-DEVICE';
       }
@@ -2906,31 +2965,40 @@ export class SalesCommandService {
     const minTarget = Number(targetCampaign?.min_qualification_target) || 0;
     const maxTarget = targetCampaign?.max_qualification_target ? Number(targetCampaign.max_qualification_target) : null;
 
-    const [rows]: any = await pool.query(`
-      SELECT 
-        COALESCE(sa.branch_id, 'c9832255-2791-401d-88b5-a3d2c870c533') AS branch_id,
-        COALESCE(sa.branch_name, 'Indiranagar Flagship Showroom') AS branch_name,
-        COALESCE(b.code, 'KA-01') AS branch_code,
-        COALESCE(b.city, 'Bengaluru') AS region,
-        COUNT(l.id) AS total_units_sold,
-        SUM(l.earned_amount) AS total_spiff_accrued,
-        COUNT(DISTINCT l.employee_id) AS active_specialists_count,
-        (
-          SELECT sa2.employee_name 
-          FROM ho_incentive_payout_ledger l2 
-          JOIN retail_brand_specialist_assignments sa2 ON l2.employee_id = sa2.employee_id 
-          WHERE sa2.branch_id = sa.branch_id 
-          GROUP BY sa2.employee_name 
-          ORDER BY COUNT(l2.id) DESC 
-          LIMIT 1
-        ) AS top_contributor_name
-      FROM ho_incentive_payout_ledger l
-      LEFT JOIN retail_brand_specialist_assignments sa ON l.employee_id = sa.employee_id
-      LEFT JOIN imago_org_db.branches b ON sa.branch_id = b.id
-      ${campaignId ? 'WHERE l.campaign_id = ?' : ''}
-      GROUP BY branch_id, branch_name, branch_code, region
-      ORDER BY total_units_sold DESC, total_spiff_accrued DESC
-    `, campaignId ? [campaignId] : []);
+    const [[rawRows], orgBranches]: any = await Promise.all([
+      pool.query(`
+        SELECT 
+          COALESCE(sa.branch_id, 'c9832255-2791-401d-88b5-a3d2c870c533') AS branch_id,
+          COALESCE(sa.branch_name, 'Indiranagar Flagship Showroom') AS branch_name,
+          COUNT(l.id) AS total_units_sold,
+          SUM(l.earned_amount) AS total_spiff_accrued,
+          COUNT(DISTINCT l.employee_id) AS active_specialists_count,
+          (
+            SELECT sa2.employee_name 
+            FROM ho_incentive_payout_ledger l2 
+            JOIN retail_brand_specialist_assignments sa2 ON l2.employee_id = sa2.employee_id 
+            WHERE sa2.branch_id = sa.branch_id 
+            GROUP BY sa2.employee_name 
+            ORDER BY COUNT(l2.id) DESC 
+            LIMIT 1
+          ) AS top_contributor_name
+        FROM ho_incentive_payout_ledger l
+        LEFT JOIN retail_brand_specialist_assignments sa ON l.employee_id = sa.employee_id
+        ${campaignId ? 'WHERE l.campaign_id = ?' : ''}
+        GROUP BY branch_id, branch_name
+        ORDER BY total_units_sold DESC, total_spiff_accrued DESC
+      `, campaignId ? [campaignId] : []),
+      fetchOrgBranches()
+    ]);
+
+    const rows = rawRows.map((r: any) => {
+      const br = findBranchInList(orgBranches, r.branch_id);
+      return {
+        ...r,
+        branch_code: br?.code || 'KA-01',
+        region: br?.city || 'Bengaluru'
+      };
+    });
 
     return rows.map((r: any, index: number) => {
       const totalUnits = Number(r.total_units_sold) || 0;
@@ -3007,11 +3075,9 @@ export class SalesCommandService {
     // Resolve employee name if missing
     let empName = data.salesEmployeeName;
     if (!empName) {
-      const [u]: any = await db.query(
-        'SELECT full_name FROM imago_org_db.users WHERE id = ?',
-        [data.salesEmployeeId]
-      );
-      empName = u[0]?.full_name || 'Floor Specialist';
+      const users = await fetchOrgUsers();
+      const matchedUser = findUserInList(users, data.salesEmployeeId);
+      empName = matchedUser?.full_name || 'Floor Specialist';
     }
 
     for (const camp of campaigns) {
@@ -3148,18 +3214,15 @@ export class SalesCommandService {
         WHERE employee_id = ? AND is_payroll_processed = 0
       `, [batchId, emp.employee_id]);
 
-      // Post to imago_hr_db.hr_payroll_line_items if table exists
-      try {
-        await pool.query(`
-          INSERT INTO imago_hr_db.hr_payroll_line_items
-            (id, employee_id, component_type, component_name, amount, is_taxable, created_at)
-          VALUES
-            (UUID(), ?, 'EARNING', 'PERFORMANCE_SPIFF', ?, 1, CURRENT_TIMESTAMP)
-        `, [emp.employee_id, amt]);
-      } catch (hrErr: any) {
-        // Table might have different columns or schema in hr service, continue gracefully
-        console.log(`[SalesCommandService] Sync to hr_payroll_line_items note: ${hrErr?.message}`);
-      }
+      // Emit payroll spiff event for HR service consumption
+      emitDomainEvent('hr.payroll.spiff_accrued', {
+        batchId,
+        employeeId: emp.employee_id,
+        componentType: 'EARNING',
+        componentName: 'PERFORMANCE_SPIFF',
+        amount: amt,
+        isTaxable: true
+      });
     }
 
     console.log(`[SalesCommandService] 💳 Payroll Sync complete! Batch: ${batchId}, Synced: ₹${totalAmt} across ${unprocessed.length} specialists`);
@@ -3175,29 +3238,22 @@ export class SalesCommandService {
   }
 
   /**
-   * Fetch active enterprise branches directly from imago_org_db.branches
+   * Fetch active enterprise branches directly from org service
    */
   async getBranches(): Promise<any[]> {
-    const [rows]: any = await pool.query(`
-      SELECT 
-        id, 
-        name, 
-        code, 
-        type, 
-        city, 
-        address, 
-        phone
-      FROM imago_org_db.branches 
-      WHERE is_active = 1 
-      ORDER BY 
-        CASE 
-          WHEN code LIKE 'BR-SH%' THEN 1 
-          WHEN code LIKE 'BR-SC%' THEN 2 
-          WHEN code LIKE 'BR-HQ%' THEN 3 
-          ELSE 4 
-        END,
-        name ASC
-    `);
+    const orgBranches = await fetchOrgBranches();
+    const rank = (code: string) => {
+      if (code.startsWith('BR-SH')) return 1;
+      if (code.startsWith('BR-SC')) return 2;
+      if (code.startsWith('BR-HQ')) return 3;
+      return 4;
+    };
+    const rows = orgBranches
+      .filter((b: any) => b.is_active === 1 || b.is_active === true)
+      .sort((a: any, b: any) =>
+        rank(String(a.code || '')) - rank(String(b.code || '')) ||
+        String(a.name || '').localeCompare(String(b.name || ''))
+      );
 
     return rows.map((b: any) => ({
       id: b.id,
@@ -3336,7 +3392,7 @@ export class SalesCommandService {
     `);
 
     // Fetch branches map for name lookups
-    const [branchRows]: any = await pool.query('SELECT id, name FROM imago_org_db.branches');
+    const branchRows = await fetchOrgBranches();
     const branchNameMap = new Map<string, string>(branchRows.map((br: any) => [br.id, br.name]));
 
     return rows.map((r: any) => {
@@ -3457,18 +3513,22 @@ export class SalesCommandService {
       targetGreetingIds = g.map((x: any) => x.id);
       targetKioskIds = k.map((x: any) => x.id);
     } else if (scopeType === 'KARNATAKA_STORES') {
-      const [g]: any = await pool.query(`
-        SELECT t.id FROM retail_greeting_terminals t
-        JOIN imago_org_db.branches b ON b.id = t.branch_id
-        WHERE t.is_active = 1 AND (b.city = 'Bangalore' OR b.address LIKE '%Karnataka%')
-      `);
-      const [k]: any = await pool.query(`
-        SELECT k.id FROM retail_kiosk_terminals k
-        JOIN imago_org_db.branches b ON b.id = k.branch_id
-        WHERE k.is_active = 1 AND (b.city = 'Bangalore' OR b.address LIKE '%Karnataka%')
-      `);
-      targetGreetingIds = g.map((x: any) => x.id);
-      targetKioskIds = k.map((x: any) => x.id);
+      const orgBranches = await fetchOrgBranches();
+      const kaBranchIds = orgBranches
+        .filter((b: any) => b.city === 'Bangalore' || String(b.address || '').includes('Karnataka'))
+        .map((b: any) => b.id);
+      if (kaBranchIds.length > 0) {
+        const [g]: any = await pool.query(
+          `SELECT id FROM retail_greeting_terminals WHERE is_active = 1 AND branch_id IN (?)`,
+          [kaBranchIds]
+        );
+        const [k]: any = await pool.query(
+          `SELECT id FROM retail_kiosk_terminals WHERE is_active = 1 AND branch_id IN (?)`,
+          [kaBranchIds]
+        );
+        targetGreetingIds = g.map((x: any) => x.id);
+        targetKioskIds = k.map((x: any) => x.id);
+      }
     } else if (scopeType === 'SPECIFIC_STORES' && branchIds.length > 0) {
       const [g]: any = await pool.query(`
         SELECT id FROM retail_greeting_terminals 
@@ -3558,8 +3618,10 @@ export class SalesCommandService {
   async getUnifiedFleetOverview(): Promise<UnifiedFleetOverviewDTO> {
     await this.ensureFleetSeedData();
 
+    const orgBranches = await fetchOrgBranches();
+
     // Query Greeting Tablets
-    const [greetingRows]: any = await pool.query(`
+    const [rawGreetingRows]: any = await pool.query(`
       SELECT 
         t.id,
         'GREETING_IPAD' as type,
@@ -3570,9 +3632,6 @@ export class SalesCommandService {
         t.ho_fleet_group,
         t.ip_address,
         t.branch_id,
-        COALESCE(b.name, 'Flagship Showroom') as branch_name,
-        COALESCE(b.code, 'IND') as branch_code,
-        COALESCE(b.city, 'Bangalore') as city,
         t.last_heartbeat_at,
         CASE 
           WHEN t.last_heartbeat_at >= NOW() - INTERVAL 15 MINUTE THEN 'ONLINE'
@@ -3588,7 +3647,6 @@ export class SalesCommandService {
         bndl.theme_color as active_theme_color,
         bndl.target_brand_name as active_brand_name
       FROM retail_greeting_terminals t
-      LEFT JOIN imago_org_db.branches b ON b.id = t.branch_id
       LEFT JOIN retail_greeting_ho_campaigns gc ON gc.id = t.active_ho_campaign_id
       LEFT JOIN (
         SELECT greeting_campaign_id, MAX(id) as latest_bundle_id
@@ -3598,11 +3656,25 @@ export class SalesCommandService {
       ) latest_gb ON latest_gb.greeting_campaign_id = t.active_ho_campaign_id
       LEFT JOIN ho_fleet_broadcast_bundles bndl ON bndl.id = latest_gb.latest_bundle_id
       WHERE t.is_active = 1
-      ORDER BY b.name ASC, t.terminal_code ASC
+      ORDER BY t.terminal_code ASC
     `);
+    const greetingRows = rawGreetingRows
+      .map((t: any) => {
+        const br = findBranchInList(orgBranches, t.branch_id);
+        return {
+          ...t,
+          branch_name: br?.name || 'Flagship Showroom',
+          branch_code: br?.code || 'IND',
+          city: br?.city || 'Bangalore'
+        };
+      })
+      .sort((a: any, b: any) =>
+        String(a.branch_name).localeCompare(String(b.branch_name)) ||
+        String(a.terminal_code).localeCompare(String(b.terminal_code))
+      );
 
     // Query 4K Showroom Kiosks
-    const [kioskRows]: any = await pool.query(`
+    const [rawKioskRows]: any = await pool.query(`
       SELECT 
         k.id,
         'KIOSK_4K' as type,
@@ -3613,9 +3685,6 @@ export class SalesCommandService {
         k.ho_fleet_group,
         k.ip_address,
         k.branch_id,
-        COALESCE(b.name, 'Flagship Showroom') as branch_name,
-        COALESCE(b.code, 'IND') as branch_code,
-        COALESCE(b.city, 'Bangalore') as city,
         k.last_heartbeat_at,
         CASE 
           WHEN k.last_heartbeat_at >= NOW() - INTERVAL 15 MINUTE THEN 'ONLINE'
@@ -3631,7 +3700,6 @@ export class SalesCommandService {
         bndl.theme_color as active_theme_color,
         bndl.target_brand_name as active_brand_name
       FROM retail_kiosk_terminals k
-      LEFT JOIN imago_org_db.branches b ON b.id = k.branch_id
       LEFT JOIN retail_kiosk_ho_campaigns kc ON kc.id = k.active_ho_campaign_id
       LEFT JOIN (
         SELECT kiosk_campaign_id, MAX(id) as latest_bundle_id
@@ -3641,8 +3709,22 @@ export class SalesCommandService {
       ) latest_kb ON latest_kb.kiosk_campaign_id = k.active_ho_campaign_id
       LEFT JOIN ho_fleet_broadcast_bundles bndl ON bndl.id = latest_kb.latest_bundle_id
       WHERE k.is_active = 1
-      ORDER BY b.name ASC, k.kiosk_code ASC
+      ORDER BY k.kiosk_code ASC
     `);
+    const kioskRows = rawKioskRows
+      .map((k: any) => {
+        const br = findBranchInList(orgBranches, k.branch_id);
+        return {
+          ...k,
+          branch_name: br?.name || 'Flagship Showroom',
+          branch_code: br?.code || 'IND',
+          city: br?.city || 'Bangalore'
+        };
+      })
+      .sort((a: any, b: any) =>
+        String(a.branch_name).localeCompare(String(b.branch_name)) ||
+        String(a.terminal_code).localeCompare(String(b.terminal_code))
+      );
 
     const activeBundles = await this.getBroadcastBundles();
 

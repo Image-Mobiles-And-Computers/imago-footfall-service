@@ -2,6 +2,12 @@ import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { seedFootfallData } from '../../database/seeds/seed-footfall-taxonomies';
+import {
+  extractAuthHeader,
+  fetchOrgBranches,
+  findBranchInList,
+  emitDomainEvent
+} from '../../utils/serviceClients';
 
 const syncRetailBrandToFinance = (brand: { id: string; code: string; name: string }) => {
   const financeUrl = process.env.FINANCE_SERVICE_URL || 'http://127.0.0.1:4009';
@@ -529,47 +535,6 @@ export const createProduct = async (req: Request, res: Response) => {
       ]
     );
 
-    // Sync to Universal Inventory (:4013) & WMS (:4012)
-    try {
-      await pool.query(
-        `INSERT INTO imago_inventory_db.inv_catalog_skus
-         (sku_id, sku_code, product_id, brand_id, category_id, brand_name, category_code, model_name, tracking_type, hsn_code, gst_rate_pct, mrp, cost_price_target, default_min_stock, default_reorder_point, default_target_max)
-         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           product_id = VALUES(product_id),
-           brand_name = VALUES(brand_name),
-           category_code = VALUES(category_code),
-           model_name = VALUES(model_name),
-           tracking_type = VALUES(tracking_type),
-           hsn_code = VALUES(hsn_code),
-           gst_rate_pct = VALUES(gst_rate_pct),
-           mrp = VALUES(mrp),
-           cost_price_target = VALUES(cost_price_target),
-           default_min_stock = VALUES(default_min_stock),
-           default_reorder_point = VALUES(default_reorder_point),
-           default_target_max = VALUES(default_target_max)`,
-        [
-          finalSku,
-          id,
-          brand_id,
-          category_id,
-          brandName,
-          catCode,
-          model_name + (default_variant ? ' ' + default_variant : ''),
-          tracking_type,
-          hsn_code,
-          targetGst,
-          targetMsrp,
-          targetCost,
-          targetMinStock,
-          targetReorderPoint,
-          targetMaxQty
-        ]
-      );
-    } catch (syncErr) {
-      console.warn('[Catalog Sync] Could not sync SKU to inv_catalog_skus:', syncErr);
-    }
-
     // Emit catalog.sku.upserted onto distributed Redis Stream EventBus (Phase 2 Zero-Breakage SSOT)
     try {
       const { getEventBus } = require('@image-mobiles-and-computers/event-bus');
@@ -732,46 +697,6 @@ export const updateProduct = async (req: Request, res: Response) => {
       ]
     );
 
-    // Sync updates to imago_inventory_db.inv_catalog_skus
-    try {
-      await pool.query(
-        `INSERT INTO imago_inventory_db.inv_catalog_skus
-         (sku_id, sku_code, product_id, brand_id, category_id, brand_name, category_code, model_name, tracking_type, hsn_code, gst_rate_pct, mrp, cost_price_target, default_min_stock, default_reorder_point, default_target_max)
-         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           brand_name = VALUES(brand_name),
-           category_code = VALUES(category_code),
-           model_name = VALUES(model_name),
-           tracking_type = VALUES(tracking_type),
-           hsn_code = VALUES(hsn_code),
-           gst_rate_pct = VALUES(gst_rate_pct),
-           mrp = VALUES(mrp),
-           cost_price_target = VALUES(cost_price_target),
-           default_min_stock = VALUES(default_min_stock),
-           default_reorder_point = VALUES(default_reorder_point),
-           default_target_max = VALUES(default_target_max)`,
-        [
-          finalSku,
-          id,
-          brand_id || existing[0].brand_id,
-          category_id || existing[0].category_id,
-          brandName,
-          categoryCode,
-          finalModel + (finalVariant ? ' ' + finalVariant : ''),
-          finalTracking,
-          finalHsn,
-          finalGst,
-          finalMsrp,
-          finalCost,
-          finalMinStock,
-          finalReorderPoint,
-          finalTargetMax
-        ]
-      );
-    } catch (syncErr) {
-      console.warn('[Catalog Sync] Could not sync updated SKU to inv_catalog_skus:', syncErr);
-    }
-
     // Emit catalog.sku.upserted onto distributed Redis Stream EventBus (Phase 2 Zero-Breakage SSOT)
     try {
       const { getEventBus } = require('@image-mobiles-and-computers/event-bus');
@@ -813,11 +738,7 @@ export const deleteProduct = async (req: Request, res: Response) => {
       return res.json({ success: true, message: 'Product deactivated because it has associated lost-opportunity records' });
     }
     await pool.query('DELETE FROM retail_product_master WHERE id = ?', [id]);
-    try {
-      await pool.query('DELETE FROM imago_inventory_db.inv_catalog_skus WHERE product_id = ?', [id]);
-    } catch (syncErr) {
-      // Non-fatal
-    }
+    emitDomainEvent('catalog.sku.deleted', { productId: id });
     res.json({ success: true, message: 'Product deleted permanently' });
   } catch (error: any) {
     res.status(500).json({ success: false, message: 'Failed to delete product', error: error.message });
@@ -1121,30 +1042,32 @@ export const getOemBays = async (req: Request, res: Response) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const [rows]: any = await pool.query(
-      `SELECT
-        ob.*,
-        bm.code AS brand_code,
-        bm.name AS brand_name,
-        bm.tier AS brand_tier,
-        bm.category_focus AS brand_category_focus,
-        COALESCE(br.name, ob.branch_id) AS branch_name,
-        c.id AS contract_id,
-        c.fiscal_quarter,
-        c.rebate_percentage,
-        c.care_attach_target_percent,
-        c.mdf_per_unit
-      FROM retail_oem_showroom_bays ob
-      INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
-      LEFT JOIN imago_org_db.branches br ON (ob.branch_id = br.code OR ob.branch_id = br.id)
-      LEFT JOIN ho_brand_oem_contracts c ON (bm.id = c.brand_id AND c.is_active = 1)
-      ${whereClause}
-      ORDER BY ob.branch_id ASC, bm.display_order ASC, ob.bay_code ASC`,
-      params
-    );
+    const [[rows], branches]: any = await Promise.all([
+      pool.query(
+        `SELECT
+          ob.*,
+          bm.code AS brand_code,
+          bm.name AS brand_name,
+          bm.tier AS brand_tier,
+          bm.category_focus AS brand_category_focus,
+          c.id AS contract_id,
+          c.fiscal_quarter,
+          c.rebate_percentage,
+          c.care_attach_target_percent,
+          c.mdf_per_unit
+        FROM retail_oem_showroom_bays ob
+        INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
+        LEFT JOIN ho_brand_oem_contracts c ON (bm.id = c.brand_id AND c.is_active = 1)
+        ${whereClause}
+        ORDER BY ob.branch_id ASC, bm.display_order ASC, ob.bay_code ASC`,
+        params
+      ),
+      fetchOrgBranches(extractAuthHeader(req))
+    ]);
 
     const parsed = (rows || []).map((r: any) => ({
       ...r,
+      branch_name: findBranchInList(branches, r.branch_id)?.name || r.branch_id,
       requires_planogram_alignment: Boolean(r.requires_planogram_alignment),
       requires_mrp_price_tags: Boolean(r.requires_mrp_price_tags),
       requires_emi_rate_cards: Boolean(r.requires_emi_rate_cards),
@@ -1255,15 +1178,19 @@ export const createOemBay = async (req: Request, res: Response) => {
       ]
     );
 
-    const [created]: any = await pool.query(
-      `SELECT ob.*, bm.code AS brand_code, bm.name AS brand_name, bm.tier AS brand_tier,
-              COALESCE(br.name, ob.branch_id) AS branch_name
-       FROM retail_oem_showroom_bays ob
-       INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
-       LEFT JOIN imago_org_db.branches br ON (ob.branch_id = br.code OR ob.branch_id = br.id)
-       WHERE ob.id = ?`,
-      [id]
-    );
+    const [[created], branches]: any = await Promise.all([
+      pool.query(
+        `SELECT ob.*, bm.code AS brand_code, bm.name AS brand_name, bm.tier AS brand_tier
+         FROM retail_oem_showroom_bays ob
+         INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
+         WHERE ob.id = ?`,
+        [id]
+      ),
+      fetchOrgBranches(extractAuthHeader(req))
+    ]);
+    if (created[0]) {
+      created[0].branch_name = findBranchInList(branches, created[0].branch_id)?.name || created[0].branch_id;
+    }
 
     res.status(201).json({
       success: true,
@@ -1355,15 +1282,19 @@ export const updateOemBay = async (req: Request, res: Response) => {
       ]
     );
 
-    const [updated]: any = await pool.query(
-      `SELECT ob.*, bm.code AS brand_code, bm.name AS brand_name, bm.tier AS brand_tier,
-              COALESCE(br.name, ob.branch_id) AS branch_name
-       FROM retail_oem_showroom_bays ob
-       INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
-       LEFT JOIN imago_org_db.branches br ON (ob.branch_id = br.code OR ob.branch_id = br.id)
-       WHERE ob.id = ?`,
-      [id]
-    );
+    const [[updated], branches]: any = await Promise.all([
+      pool.query(
+        `SELECT ob.*, bm.code AS brand_code, bm.name AS brand_name, bm.tier AS brand_tier
+         FROM retail_oem_showroom_bays ob
+         INNER JOIN retail_brand_master bm ON ob.brand_id = bm.id
+         WHERE ob.id = ?`,
+        [id]
+      ),
+      fetchOrgBranches(extractAuthHeader(req))
+    ]);
+    if (updated[0]) {
+      updated[0].branch_name = findBranchInList(branches, updated[0].branch_id)?.name || updated[0].branch_id;
+    }
     res.json({ success: true, message: 'OEM showroom bay updated successfully.', data: updated[0] });
   } catch (error: any) {
     res.status(500).json({ success: false, message: 'Failed to update OEM showroom bay', error: error.message });

@@ -1,7 +1,7 @@
 -- ==============================================================================
 -- IMAGO Head Office Sales Operations Schema
 -- Migration: 010_link_real_org_branches_to_sales_targets.sql
--- Link canonical branch UUIDs from imago_org_db.branches to ho_sales_targets
+-- Link canonical branch UUIDs from org branches to ho_sales_targets
 -- ==============================================================================
 
 USE `imago_footfall_db`;

@@ -1,5 +1,6 @@
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
+import { fetchHrEmployees, fetchHrBrands } from '../../utils/serviceClients';
 
 export async function seedGreetingConcierge(): Promise<void> {
   const connection = await pool.getConnection();
@@ -7,11 +8,7 @@ export async function seedGreetingConcierge(): Promise<void> {
     console.log('[Greeting Seed] Seeding greeting concierge master records...');
     await connection.beginTransaction();
 
-    // 1. Showroom branch IDs from imago_org_db
-    const [branches]: any = await connection.query(`
-      SELECT id, name, code FROM imago_org_db.branches 
-      WHERE code LIKE 'BR-SH-%' OR id = 'c9832255-2791-401d-88b5-a3d2c870c533'
-    `);
+    // 1. Canonical Showroom branch IDs
 
     const indiranagarId = 'c9832255-2791-401d-88b5-a3d2c870c533';
     const koramangalaId = '830f08dd-12d9-49da-86e8-b52a55d2eda5';
@@ -127,12 +124,17 @@ export async function seedGreetingConcierge(): Promise<void> {
     }
 
     // 4. Seed Floor Presence for Showroom Staff
-    const [allRetailStaff]: any = await connection.query(`
-      SELECT e.id as employee_id, e.branch_id, e.designation, e.employment_type, bp.brand_name
-      FROM imago_hr_db.hr_employees e
-      LEFT JOIN imago_hr_db.hr_brand_partners bp ON e.brand_partner_id = bp.id
-      WHERE e.division = 'RETAIL' AND e.status = 'ACTIVE'
-    `);
+    const [hrEmployees, hrBrands] = await Promise.all([fetchHrEmployees(), fetchHrBrands()]);
+    const brandMap = new Map<string, string>(hrBrands.map((b: any) => [b.id, b.brand_name || b.name]));
+    const allRetailStaff = hrEmployees
+      .filter((e: any) => e.division === 'RETAIL' && e.status === 'ACTIVE')
+      .map((e: any) => ({
+        employee_id: e.id,
+        branch_id: e.branch_id,
+        designation: e.designation,
+        employment_type: e.employment_type,
+        brand_name: brandMap.get(e.brand_partner_id) || null
+      }));
 
     for (let i = 0; i < allRetailStaff.length; i++) {
       const emp = allRetailStaff[i];

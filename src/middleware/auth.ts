@@ -1,6 +1,33 @@
 import { Request, Response, NextFunction } from 'express';
 import { verifyImagoToken } from '@image-mobiles-and-computers/auth-sdk';
-import { pool } from '../config/db';
+import { fetchIamRolePermissions } from '../utils/serviceClients';
+
+function parseHeaderList(val: string | string[] | undefined): string[] {
+  if (!val) return [];
+  const raw = Array.isArray(val) ? val.join(',') : val;
+  return raw
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function buildUserFromGatewayHeaders(req: Request): AuthenticatedUser | null {
+  const userId = req.headers['x-user-id'];
+  if (!userId || typeof userId !== 'string') return null;
+  const roles = parseHeaderList(req.headers['x-user-roles'] || req.headers['x-user-role']);
+  const permissions = parseHeaderList(req.headers['x-user-permissions'] || req.headers['x-permissions']);
+  return {
+    id: userId,
+    employee_code: (req.headers['x-user-employee-code'] as string) || '',
+    full_name: (req.headers['x-user-name'] as string) || '',
+    email: (req.headers['x-user-email'] as string) || '',
+    department_id: (req.headers['x-user-dept-id'] as string) || null,
+    branch_id: (req.headers['x-user-branch-id'] as string) || null,
+    roles: roles.length > 0 ? roles : ['STAFF'],
+    role_scopes: parseHeaderList(req.headers['x-user-role-scopes']) || ['BRANCH'],
+    permissions
+  };
+}
 
 export interface AuthenticatedUser {
   id: string;
@@ -21,6 +48,15 @@ export interface AuthRequest extends Request {
 export const authenticateJwt = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const gatewayUser = buildUserFromGatewayHeaders(req);
+    if (gatewayUser) {
+      req.user = gatewayUser;
+      if (req.user.permissions.length === 0 && req.user.roles.length > 0 && !req.user.roles.includes('SUPER_ADMIN')) {
+        req.user.permissions = await fetchIamRolePermissions(req.user.roles);
+      }
+      next();
+      return;
+    }
     res.status(401).json({ success: false, message: 'Authentication required. Missing Bearer token.' });
     return;
   }
@@ -28,6 +64,8 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
   const token = authHeader.split(' ')[1];
   try {
     const decoded = await verifyImagoToken(token);
+    const headerPerms = parseHeaderList(req.headers['x-user-permissions'] || req.headers['x-permissions']);
+    const headerBranchId = (req.headers['x-user-branch-id'] as string) || undefined;
 
     req.user = {
       id: decoded.userId || decoded.id,
@@ -35,28 +73,14 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
       full_name: decoded.fullName || decoded.full_name || decoded.name || '',
       email: decoded.email,
       department_id: decoded.departmentId || decoded.department_id,
-      branch_id: decoded.branchId || decoded.branch_id,
+      branch_id: decoded.branchId || decoded.branch_id || headerBranchId,
       roles: decoded.roles || ['STAFF'],
       role_scopes: decoded.role_scopes || ['BRANCH'],
-      permissions: decoded.permissions || []
+      permissions: (decoded.permissions && decoded.permissions.length > 0) ? decoded.permissions : headerPerms
     };
 
     if (req.user.permissions.length === 0 && req.user.roles.length > 0 && !req.user.roles.includes('SUPER_ADMIN')) {
-      try {
-        const [permRows]: any = await pool.query(
-          `SELECT DISTINCT p.code 
-           FROM imago_iam_db.permissions p
-           JOIN imago_iam_db.role_permissions rp ON p.id = rp.permission_id
-           JOIN imago_iam_db.roles r ON rp.role_id = r.id
-           WHERE r.name IN (?)`,
-          [req.user.roles]
-        );
-        if (Array.isArray(permRows)) {
-          req.user.permissions = permRows.map((r: any) => r.code);
-        }
-      } catch (err) {
-        // non-blocking
-      }
+      req.user.permissions = await fetchIamRolePermissions(req.user.roles);
     }
 
     next();
@@ -68,6 +92,10 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
 export const optionalAuthenticateJwt = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const gatewayUser = buildUserFromGatewayHeaders(req);
+    if (gatewayUser) {
+      req.user = gatewayUser;
+    }
     return next();
   }
 

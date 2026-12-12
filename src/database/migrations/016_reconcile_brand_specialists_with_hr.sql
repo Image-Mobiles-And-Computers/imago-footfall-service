@@ -2,7 +2,7 @@
 -- IMAGO Head Office Sales Operations & Commercial Command Engine
 -- Migration: 016_reconcile_brand_specialists_with_hr.sql
 -- Reconcile imago_footfall_db.retail_brand_specialist_assignments 1:1 with
--- authoritative imago_hr_db.hr_employees + imago_hr_db.hr_brand_partners.
+-- authoritative HR employees + HR brand partners.
 -- Fixes IMG-201 (Sneha Pillai) stale Sony assignment -> Samsung Mobile,
 -- aligns specialist_type, and deactivates any stale/unlinked rows.
 -- ==============================================================================

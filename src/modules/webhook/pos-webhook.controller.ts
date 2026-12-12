@@ -2,6 +2,12 @@ import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { salesCommandService } from '../sales-command/sales.service';
+import {
+  extractAuthHeader,
+  fetchOrgBranches,
+  findBranchInList,
+  fetchInventorySkus
+} from '../../utils/serviceClients';
 
 export const handlePosWebhook = async (req: Request, res: Response) => {
   const connection = await pool.getConnection();
@@ -42,12 +48,10 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
       if (effectiveBranchId === '1aea7937-4abc-4bb3-bb48-283172b49b8c') {
         effectiveBranchId = 'c9832255-2791-401d-88b5-a3d2c870c533';
       } else {
-        const [brRows]: any = await connection.query(
-          `SELECT id FROM imago_org_db.branches WHERE id = ? OR UPPER(code) = UPPER(?) LIMIT 1`,
-          [rawBranchId, rawBranchId]
-        );
-        if (brRows[0]?.id) {
-          effectiveBranchId = brRows[0].id;
+        const branches = await fetchOrgBranches(extractAuthHeader(req));
+        const matchedBranch = findBranchInList(branches, rawBranchId);
+        if (matchedBranch?.id) {
+          effectiveBranchId = matchedBranch.id;
         }
       }
     } catch {
@@ -148,11 +152,9 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
     let brandName: string | null = req.body.brand_name || null;
     if (!brandName && productSku) {
       try {
-        const [skuRows]: any = await connection.query(
-          `SELECT brand_name FROM imago_inventory_db.inv_catalog_skus WHERE sku_code = ? LIMIT 1`,
-          [productSku]
-        );
-        if (skuRows[0]?.brand_name) brandName = skuRows[0].brand_name;
+        const skus = await fetchInventorySkus(productSku, extractAuthHeader(req));
+        const matchedSku = skus.find((s: any) => String(s.sku_code || '').toUpperCase() === String(productSku).toUpperCase());
+        if (matchedSku?.brand_name) brandName = matchedSku.brand_name;
       } catch {
         // fallback below
       }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
+import { fetchOrgBranches, fetchOrgUsers, emitDomainEvent } from '../../utils/serviceClients';
 
 export interface SeedOptions {
   fresh?: boolean;
@@ -151,38 +152,20 @@ export async function seedProducts(connection: any): Promise<number> {
       );
     }
 
-    // Also sync to imago_inventory_db.inv_catalog_skus for complete cross-module data integrity
-    try {
-      await connection.query(
-        `INSERT INTO imago_inventory_db.inv_catalog_skus
-         (sku_id, sku_code, brand_id, category_id, brand_name, category_code, model_name, tracking_type, hsn_code, gst_rate_pct, mrp, cost_price_target)
-         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           brand_name = VALUES(brand_name),
-           category_code = VALUES(category_code),
-           model_name = VALUES(model_name),
-           tracking_type = VALUES(tracking_type),
-           hsn_code = VALUES(hsn_code),
-           gst_rate_pct = VALUES(gst_rate_pct),
-           mrp = VALUES(mrp),
-           cost_price_target = VALUES(cost_price_target)`,
-        [
-          skuCode,
-          brand.id,
-          category.id,
-          brand.name,
-          ((category as any).code || category.name).toUpperCase().replace(/\s+/g, '_'),
-          p.model_name + (p.default_variant ? ' ' + p.default_variant : ''),
-          trackingType,
-          hsnCode,
-          gstRatePct,
-          p.msrp || 0.00,
-          costPrice
-        ]
-      );
-    } catch (syncErr) {
-      // Non-fatal if cross-db isn't direct
-    }
+    // Emit catalog.sku.upserted for Inventory & WMS cross-module sync
+    emitDomainEvent('catalog.sku.upserted', {
+      skuCode,
+      brandId: brand.id,
+      categoryId: category.id,
+      brandName: brand.name,
+      categoryCode: ((category as any).code || category.name).toUpperCase().replace(/\s+/g, '_'),
+      modelName: p.model_name + (p.default_variant ? ' ' + p.default_variant : ''),
+      trackingType,
+      hsnCode,
+      gstRatePct,
+      mrp: p.msrp || 0.00,
+      costPriceTarget: costPrice
+    });
 
     count++;
   }
@@ -192,18 +175,16 @@ export async function seedProducts(connection: any): Promise<number> {
 }
 
 export async function seedSampleSessions(connection: any): Promise<number> {
-  const [branches]: any = await connection.query(`SELECT id, name, code FROM imago_org_db.branches LIMIT 4`);
+  const branches = (await fetchOrgBranches()).slice(0, 4);
   const indiranagarBranch = branches.find((b: any) => b.name?.includes('Indiranagar')) || branches[0];
   const koramangalaBranch = branches.find((b: any) => b.name?.includes('Koramangala')) || branches[1] || branches[0];
 
   if (!indiranagarBranch) {
-    console.warn('[Footfall Seeder] No branch found in imago_org_db. Skipping sample sessions.');
+    console.warn('[Footfall Seeder] No branch found in org service. Skipping sample sessions.');
     return 0;
   }
 
-  const [staffUsers]: any = await connection.query(
-    `SELECT id, full_name, employee_code, email FROM imago_iam_db.users WHERE is_active = TRUE LIMIT 10`
-  );
+  const staffUsers = (await fetchOrgUsers()).filter((u: any) => u.is_active === 1 || u.is_active === true).slice(0, 10);
 
   const defaultStaff = staffUsers[0] || { id: uuidv4(), full_name: 'Rajesh Sharma', employee_code: 'EMP-001' };
   const secondStaff = staffUsers[1] || { id: uuidv4(), full_name: 'Priya Sundaram', employee_code: 'EMP-002' };

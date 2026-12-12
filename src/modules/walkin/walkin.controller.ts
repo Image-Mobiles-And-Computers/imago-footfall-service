@@ -4,6 +4,16 @@ import { v4 as uuidv4 } from 'uuid';
 import { AuthRequest } from '../../middleware/auth';
 import { resolveBranchScope, isGlobalUser } from '../../middleware/rbacScope';
 import { salesCommandService } from '../sales-command/sales.service';
+import {
+  extractAuthHeader,
+  fetchNplVipClients,
+  fetchPosTransactions,
+  emitDomainEvent
+} from '../../utils/serviceClients';
+
+function normalizePhone10(phone?: string | null): string {
+  return String(phone || '').replace(/\D/g, '').slice(-10);
+}
 
 export const createWalkIn = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
@@ -43,19 +53,17 @@ export const createWalkIn = async (req: AuthRequest, res: Response) => {
     let customerType = 'ANONYMOUS';
     const cleanPhone = customer_phone?.trim();
     if (cleanPhone && cleanPhone.length >= 10) {
+      const authHeader = extractAuthHeader(req);
       try {
-        const [vipRows]: any = await connection.query(`
-          SELECT client_id, customer_name, vip_tier FROM imago_npl_db.npl_branch_vip_clients
-          WHERE RIGHT(REPLACE(REPLACE(customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(?, ' ', ''), '+91', ''), 10)
-          LIMIT 1
-        `, [cleanPhone]);
+        const vipRows = await fetchNplVipClients({ phone: cleanPhone }, authHeader);
 
         if (vipRows && vipRows.length > 0) {
           customerType = 'VIP';
-          await connection.query(
-            'UPDATE imago_npl_db.npl_branch_vip_clients SET last_walkin_at = NOW(), updated_at = NOW() WHERE client_id = ?',
-            [vipRows[0].client_id]
-          );
+          emitDomainEvent('npl.vip.walkin_seen', {
+            client_id: vipRows[0].client_id,
+            customer_phone: cleanPhone,
+            branch_id: req.user?.branch_id || targetBranchId
+          });
         } else {
           const [history]: any = await connection.query(
             'SELECT COUNT(*) as visits FROM retail_walkin_sessions WHERE customer_phone = ?',
@@ -63,18 +71,18 @@ export const createWalkIn = async (req: AuthRequest, res: Response) => {
           );
           customerType = (history[0]?.visits > 0) ? 'RETURNING' : 'NEW';
 
-          // Auto-enroll new customer into VIP Roster as SHOWROOM VIP
+          // Auto-enroll new customer into VIP Roster as SHOWROOM VIP via domain event
           const clientId = `bcl-${uuidv4().slice(0, 8)}`;
-          await connection.query(`
-            INSERT IGNORE INTO imago_npl_db.npl_branch_vip_clients (
-              client_id, customer_name, customer_phone, branch_code, vip_tier, source, historical_spend, loyalty_points_balance, last_walkin_at, is_active
-            ) VALUES (?, ?, ?, ?, 'SHOWROOM VIP', 'SHOWROOM_WALKIN', 0, 0, NOW(), 1)
-          `, [
-            clientId,
-            customer_name?.trim() || 'Walk-In Customer',
-            cleanPhone,
-            req.user?.branch_id || targetBranchId
-          ]);
+          emitDomainEvent('npl.vip.auto_enroll', {
+            client_id: clientId,
+            customer_name: customer_name?.trim() || 'Walk-In Customer',
+            customer_phone: cleanPhone,
+            branch_code: req.user?.branch_id || targetBranchId,
+            vip_tier: 'SHOWROOM VIP',
+            source: 'SHOWROOM_WALKIN',
+            historical_spend: 0,
+            loyalty_points_balance: 0
+          });
         }
       } catch (err) {
         console.warn('[Walkin] VIP check / enrollment note:', (err as any).message);
@@ -169,13 +177,8 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
              t.discount_reason as ho_discount_reason,
              COALESCE(NULLIF(s.requested_sku_code, ''), NULLIF(t.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
              COALESCE(NULLIF(s.requested_product_name, ''), NULLIF(t.product_name, '')) as intent_sku_name,
-             GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), t.expires_at)) as ho_sla_remaining_seconds,
-             vip.vip_tier as vip_tier,
-             vip.loyalty_points_balance as loyalty_points_balance,
-             vip.historical_spend as vip_historical_spend
+             GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), t.expires_at)) as ho_sla_remaining_seconds
       FROM retail_walkin_sessions s
-      LEFT JOIN imago_npl_db.npl_branch_vip_clients vip
-        ON (s.customer_phone IS NOT NULL AND RIGHT(REPLACE(REPLACE(s.customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(vip.customer_phone, ' ', ''), '+91', ''), 10))
       LEFT JOIN (
         SELECT t1.*
         FROM ho_price_exception_requests t1
@@ -196,7 +199,25 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
     }
 
     query += ' ORDER BY s.entered_at DESC';
-    const [rows] = await pool.query(query, params);
+    const authHeader = extractAuthHeader(req);
+    const [[rawRows], vipList]: any = await Promise.all([
+      pool.query(query, params),
+      fetchNplVipClients({ branchId: targetBranchId || undefined }, authHeader)
+    ]);
+    const vipByPhone = new Map<string, any>();
+    for (const v of vipList) {
+      const p10 = normalizePhone10(v.customer_phone);
+      if (p10) vipByPhone.set(p10, v);
+    }
+    const rows = rawRows.map((r: any) => {
+      const vip = r.customer_phone ? vipByPhone.get(normalizePhone10(r.customer_phone)) : null;
+      return {
+        ...r,
+        vip_tier: vip?.vip_tier || null,
+        loyalty_points_balance: vip?.loyalty_points_balance ?? null,
+        vip_historical_spend: vip?.historical_spend ?? null
+      };
+    });
     res.json({ success: true, data: rows });
   } catch (error: any) {
     res.status(500).json({ success: false, message: 'Failed to fetch active walk-in sessions', error: error.message });
@@ -634,14 +655,13 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
              TIMESTAMPDIFF(MINUTE, s.entered_at, COALESCE(s.exited_at, NOW())) as dwell_minutes,
              TIMESTAMPDIFF(SECOND, s.entered_at, COALESCE(s.exited_at, NOW())) as dwell_seconds,
              c.invoice_number,
-             COALESCE(c.pos_transaction_id, pt.transaction_id) as pos_transaction_id,
+             c.pos_transaction_id as pos_transaction_id,
              c.invoice_amount,
              c.payment_method,
              c.sold_skus,
              c.product_sku,
              c.serial_number,
              c.brand_name as converted_brand_name,
-             CASE WHEN pt.transaction_id IS NOT NULL THEN 1 ELSE 0 END as has_pos_invoice,
              t.category as lost_reason_category,
              t.label as lost_reason_label,
              COALESCE(NULLIF(s.requested_sku_code, ''), NULLIF(hpr.product_sku, ''), NULLIF(s.requested_product_id, '')) as intent_sku_code,
@@ -654,13 +674,8 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
              hpr.approved_discount as ho_approved_discount,
              hpr.authorization_code as ho_authorization_code,
              lo.competitor_price,
-             lo.notes as lost_notes,
-             vip.vip_tier as vip_tier,
-             vip.loyalty_points_balance as loyalty_points_balance,
-             vip.historical_spend as vip_historical_spend
+             lo.notes as lost_notes
       FROM retail_walkin_sessions s
-      LEFT JOIN imago_npl_db.npl_branch_vip_clients vip
-        ON (s.customer_phone IS NOT NULL AND RIGHT(REPLACE(REPLACE(s.customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(vip.customer_phone, ' ', ''), '+91', ''), 10))
       LEFT JOIN (
         SELECT t1.*
         FROM ho_price_exception_requests t1
@@ -672,7 +687,6 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
         ) t2 ON t1.walkin_session_id = t2.walkin_session_id AND t1.created_at = t2.max_created
       ) hpr ON s.id = hpr.walkin_session_id
       LEFT JOIN retail_conversions c ON s.id = c.session_id
-      LEFT JOIN imago_pos_db.pos_transactions pt ON (pt.invoice_number = c.invoice_number OR (c.pos_transaction_id IS NOT NULL AND pt.transaction_id = c.pos_transaction_id))
       LEFT JOIN retail_lost_opportunities lo ON s.id = lo.session_id
       LEFT JOIN retail_reason_taxonomies t ON lo.taxonomy_id = t.id
       WHERE 1=1
@@ -718,7 +732,38 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
     query += ' ORDER BY s.entered_at DESC LIMIT ? OFFSET ?';
     params.push(Number(limit), Number(offset));
 
-    const [rows] = await pool.query(query, params);
+    const authHeader = extractAuthHeader(req);
+    const [[rawRows], vipList, posTxns]: any = await Promise.all([
+      pool.query(query, params),
+      fetchNplVipClients({ branchId: targetBranchId || undefined }, authHeader),
+      fetchPosTransactions({}, authHeader)
+    ]);
+
+    const vipByPhone = new Map<string, any>();
+    for (const v of vipList) {
+      const p10 = normalizePhone10(v.customer_phone);
+      if (p10) vipByPhone.set(p10, v);
+    }
+    const posByInvoice = new Map<string, any>();
+    const posById = new Map<string, any>();
+    for (const pt of posTxns) {
+      if (pt.invoice_number) posByInvoice.set(String(pt.invoice_number), pt);
+      if (pt.transaction_id) posById.set(String(pt.transaction_id), pt);
+    }
+
+    const rows = rawRows.map((r: any) => {
+      const vip = r.customer_phone ? vipByPhone.get(normalizePhone10(r.customer_phone)) : null;
+      const pt = (r.invoice_number && posByInvoice.get(String(r.invoice_number))) ||
+                 (r.pos_transaction_id && posById.get(String(r.pos_transaction_id))) || null;
+      return {
+        ...r,
+        pos_transaction_id: r.pos_transaction_id || pt?.transaction_id || null,
+        has_pos_invoice: pt ? 1 : 0,
+        vip_tier: vip?.vip_tier || null,
+        loyalty_points_balance: vip?.loyalty_points_balance ?? null,
+        vip_historical_spend: vip?.historical_spend ?? null
+      };
+    });
 
     // Count query
     let countQuery = `
@@ -831,13 +876,10 @@ export const lookupCustomer = async (req: AuthRequest, res: Response) => {
     // 2. Lookup customer history or Customer Master
     let masterProfile: any = null;
     try {
-      const [masterRows]: any = await pool.query(
-        `SELECT * FROM imago_npl_db.npl_branch_vip_clients WHERE customer_phone = ? OR customer_phone LIKE ? LIMIT 1`,
-        [cleanPhone, `%${cleanPhone}`]
-      );
+      const masterRows = await fetchNplVipClients({ phone: cleanPhone }, extractAuthHeader(req));
       masterProfile = masterRows[0] || null;
     } catch {
-      // ignore if imago_npl_db not available yet
+      // ignore if NPL service not available yet
     }
 
     const [historyRows]: any = await pool.query(`

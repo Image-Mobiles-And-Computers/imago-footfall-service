@@ -1,5 +1,6 @@
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
+import { fetchHrEmployees, fetchHrBrands, fetchOrgUsers, findUserInList } from '../../utils/serviceClients';
 
 export interface CopilotPlaybook {
   archetype: string;
@@ -32,30 +33,30 @@ export class CopilotService {
   }> {
     try {
       // In IMAGO, associates have employee codes or PINs. Fallback demo pin '1234' or '4006' or employee match
-      const [rows]: any = await pool.query(`
-        SELECT 
-          e.id, 
-          e.employee_code, 
-          e.designation,
-          COALESCE(bp.brand_name, 'Showroom Sales') as brand_specialization,
-          COALESCE(u.full_name, e.employee_code) as full_name
-        FROM imago_hr_db.hr_employees e
-        LEFT JOIN imago_hr_db.hr_brand_partners bp ON e.brand_partner_id = bp.id
-        LEFT JOIN imago_iam_db.users u ON e.user_id = u.id
-        WHERE (e.employee_code LIKE ? OR e.id LIKE ? OR ? IN ('1234', '4006', '9999'))
-        LIMIT 1
-      `, [`%${pin}%`, `%${pin}%`, pin]);
+      const [employees, brands, users] = await Promise.all([
+        fetchHrEmployees(),
+        fetchHrBrands(),
+        fetchOrgUsers()
+      ]);
+      const brandMap = new Map(brands.map((b: any) => [b.id, b.brand_name || b.name]));
+      const pinUpper = String(pin || '').toUpperCase();
+      const isDemoPin = ['1234', '4006', '9999'].includes(pin);
+      const emp = employees.find((e: any) =>
+        isDemoPin ||
+        String(e.employee_code || '').toUpperCase().includes(pinUpper) ||
+        String(e.id || '').toUpperCase().includes(pinUpper)
+      );
 
-      if (rows && rows.length > 0) {
-        const emp = rows[0];
+      if (emp) {
+        const user = findUserInList(users, emp.user_id);
         return {
           authenticated: true,
           employee: {
             id: emp.id,
-            fullName: emp.full_name || 'Showroom Sales Associate',
+            fullName: user?.full_name || emp.full_name || emp.employee_code || 'Showroom Sales Associate',
             employeeCode: emp.employee_code || 'EMP-101',
             designation: emp.designation || 'Sales Consultant',
-            specialization: emp.brand_specialization || 'Flagship Smartphone Specialist'
+            specialization: brandMap.get(emp.brand_partner_id) || 'Showroom Sales'
           }
         };
       }

@@ -1,4 +1,12 @@
 import { pool } from '../../config/db';
+import {
+  fetchHrEmployees,
+  fetchHrBrands,
+  fetchOrgUsers,
+  fetchOrgBranches,
+  findBranchInList,
+  findUserInList
+} from '../../utils/serviceClients';
 
 export interface FloorStaffStatus {
   employee_id: string;
@@ -43,51 +51,70 @@ export class PresenceService {
     const connection = await pool.getConnection();
     try {
       const isSpecificBranch = branchId && branchId !== 'ALL' && branchId !== 'undefined' && branchId !== 'null';
-      let branchWhere = '';
-      const params: any[] = [];
-      if (isSpecificBranch) {
-        branchWhere = 'AND e.branch_id = ?';
-        params.push(branchId);
-      }
 
-      // 1. Fetch retail employees from imago_hr_db + user identity + branch
-      const [hrRows]: any = await connection.query(`
-        SELECT 
-          e.id as employee_id,
-          e.employee_code,
-          e.branch_id,
-          COALESCE(b.name, 'Showroom Branch') as branch_name,
-          e.designation,
-          e.employment_type,
-          COALESCE(sa.brand_id, e.brand_partner_id) as brand_partner_id,
-          COALESCE(sa.brand_name, bp.brand_name) as brand_name,
-          u.full_name,
-          u.email as user_email,
-          COALESCE(sfs.current_status, 'AVAILABLE') as current_status,
-          COALESCE(sfs.floor_zone, 'Main Showroom Floor') as floor_zone,
-          sfs.current_walkin_session_id,
-          sfs.status_updated_at,
-          ws.customer_name as active_customer_name,
-          ws.session_number as active_session_number,
-          TIMESTAMPDIFF(MINUTE, COALESCE(ws.engaged_at, sfs.status_updated_at, NOW()), NOW()) as elapsed_minutes
-        FROM imago_hr_db.hr_employees e
-        LEFT JOIN imago_iam_db.users u ON e.user_id = u.id
-        LEFT JOIN imago_org_db.branches b ON e.branch_id = b.id
-        LEFT JOIN imago_hr_db.hr_brand_partners bp ON e.brand_partner_id = bp.id
-        LEFT JOIN retail_brand_specialist_assignments sa ON e.user_id = sa.employee_id AND sa.is_active = 1
-        LEFT JOIN retail_staff_floor_status sfs ON e.id = sfs.employee_id
-        LEFT JOIN retail_walkin_sessions ws ON sfs.current_walkin_session_id = ws.id AND ws.status = 'ENGAGED'
-        WHERE e.division = 'RETAIL' AND e.status = 'ACTIVE' ${branchWhere}
-        ORDER BY 
-          b.name ASC,
-          CASE 
-            WHEN e.employment_type = 'BRAND_PROMOTER' THEN 1
-            WHEN e.designation LIKE '%Sales%' THEN 2
-            WHEN e.designation LIKE '%Technician%' THEN 3
-            ELSE 4
-          END,
-          u.full_name ASC
-      `, params);
+      // 1. Fetch retail employees from HR service + user identity + branch + local floor status
+      const [allEmployees, brands, users, branches, [saRows], [sfsRows], [wsRows]]: any = await Promise.all([
+        fetchHrEmployees(),
+        fetchHrBrands(),
+        fetchOrgUsers(),
+        fetchOrgBranches(),
+        connection.query('SELECT employee_id, brand_id, brand_name FROM retail_brand_specialist_assignments WHERE is_active = 1'),
+        connection.query('SELECT employee_id, current_status, floor_zone, current_walkin_session_id, status_updated_at FROM retail_staff_floor_status'),
+        connection.query("SELECT id, customer_name, session_number, engaged_at FROM retail_walkin_sessions WHERE status = 'ENGAGED'")
+      ]);
+
+      const brandMap = new Map<string, string>(brands.map((b: any) => [b.id, b.brand_name || b.name]));
+      const saMap = new Map<string, any>(saRows.map((sa: any) => [sa.employee_id, sa]));
+      const sfsMap = new Map<string, any>(sfsRows.map((sfs: any) => [sfs.employee_id, sfs]));
+      const wsMap = new Map<string, any>(wsRows.map((ws: any) => [ws.id, ws]));
+
+      const hrRows = allEmployees
+        .filter((e: any) => {
+          if (e.division && e.division !== 'RETAIL') return false;
+          if (e.status && e.status !== 'ACTIVE') return false;
+          if (isSpecificBranch && e.branch_id !== branchId) return false;
+          return true;
+        })
+        .map((e: any) => {
+          const user = findUserInList(users, e.user_id);
+          const branch = findBranchInList(branches, e.branch_id);
+          const sa = saMap.get(e.user_id);
+          const sfs = sfsMap.get(e.id);
+          const ws = sfs?.current_walkin_session_id ? wsMap.get(sfs.current_walkin_session_id) : null;
+          const refTime = ws?.engaged_at || sfs?.status_updated_at;
+          const elapsedMinutes = refTime ? Math.floor((Date.now() - new Date(refTime).getTime()) / 60000) : 0;
+
+          return {
+            employee_id: e.id,
+            employee_code: e.employee_code,
+            branch_id: e.branch_id,
+            branch_name: branch?.name || 'Showroom Branch',
+            designation: e.designation,
+            employment_type: e.employment_type,
+            brand_partner_id: sa?.brand_id || e.brand_partner_id,
+            brand_name: sa?.brand_name || brandMap.get(e.brand_partner_id) || null,
+            full_name: user?.full_name || e.full_name,
+            user_email: user?.email || e.email,
+            current_status: sfs?.current_status || 'AVAILABLE',
+            floor_zone: sfs?.floor_zone || 'Main Showroom Floor',
+            current_walkin_session_id: sfs?.current_walkin_session_id || null,
+            status_updated_at: sfs?.status_updated_at || null,
+            active_customer_name: ws?.customer_name || null,
+            active_session_number: ws?.session_number || null,
+            elapsed_minutes: elapsedMinutes
+          };
+        })
+        .sort((a: any, b: any) => {
+          const bCmp = String(a.branch_name).localeCompare(String(b.branch_name));
+          if (bCmp !== 0) return bCmp;
+          const rank = (r: any) =>
+            r.employment_type === 'BRAND_PROMOTER' ? 1 :
+            String(r.designation || '').includes('Sales') ? 2 :
+            String(r.designation || '').includes('Technician') ? 3 : 4;
+          const rCmp = rank(a) - rank(b);
+          if (rCmp !== 0) return rCmp;
+          return String(a.full_name || '').localeCompare(String(b.full_name || ''));
+        });
 
       const staffList: FloorStaffStatus[] = hrRows.map((r: any) => {
         let status = r.current_status || 'AVAILABLE';

@@ -6,6 +6,15 @@ import { resolveBranchScope, isGlobalUser } from '../../middleware/rbacScope';
 import { PresenceService } from './presence.service';
 import { RoutingEngine } from './routing.engine';
 import { QueueService } from './queue.service';
+import {
+  extractAuthHeader,
+  fetchOrgBranches,
+  fetchOrgUsers,
+  fetchNplVipClients,
+  findBranchInList,
+  findUserInList,
+  emitDomainEvent
+} from '../../utils/serviceClients';
 
 /**
  * 3-Second Quick Intake at Greeting Desk
@@ -74,24 +83,21 @@ export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
     const cleanPhone = customer_phone?.trim();
 
     if (cleanPhone && cleanPhone.length >= 10) {
+      const authHeader = extractAuthHeader(req);
       // 3a. Check master VIP Client Roster first
       try {
-        const [vipRows]: any = await connection.query(`
-          SELECT client_id, customer_name, vip_tier FROM imago_npl_db.npl_branch_vip_clients
-          WHERE RIGHT(REPLACE(REPLACE(customer_phone, ' ', ''), '+91', ''), 10) = RIGHT(REPLACE(REPLACE(?, ' ', ''), '+91', ''), 10)
-          LIMIT 1
-        `, [cleanPhone]);
-
+        const vipRows = await fetchNplVipClients({ phone: cleanPhone }, authHeader);
         if (vipRows && vipRows.length > 0) {
           customerType = 'VIP';
           isVip = true;
-          await connection.query(
-            'UPDATE imago_npl_db.npl_branch_vip_clients SET last_walkin_at = NOW(), updated_at = NOW() WHERE client_id = ?',
-            [vipRows[0].client_id]
-          );
+          emitDomainEvent('npl.vip.walkin_seen', {
+            client_id: vipRows[0].client_id,
+            customer_phone: cleanPhone,
+            branch_id: req.user?.branch_id || targetBranchId
+          });
         }
       } catch (vipErr) {
-        console.warn('[Greeting] Cross-DB VIP lookup note:', (vipErr as any).message);
+        console.warn('[Greeting] VIP lookup note:', (vipErr as any).message);
       }
 
       // 3b. If not in VIP Roster, evaluate store historical walkin conversion spend
@@ -117,25 +123,18 @@ export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
           customerType = 'NEW';
         }
 
-        // Auto-enroll new or returning customer into VIP Roster as SHOWROOM VIP
-        try {
-          const clientId = `bcl-${uuidv4().slice(0, 8)}`;
-          await connection.query(`
-            INSERT IGNORE INTO imago_npl_db.npl_branch_vip_clients (
-              client_id, customer_name, customer_phone, branch_code, vip_tier, source, historical_spend, loyalty_points_balance, last_walkin_at, is_active
-            ) VALUES (?, ?, ?, ?, ?, 'SHOWROOM_WALKIN', ?, ?, NOW(), 1)
-          `, [
-            clientId,
-            customer_name?.trim() || 'Walk-In Customer',
-            cleanPhone,
-            req.user?.branch_id || targetBranchId,
-            totalSpent >= 150000 ? 'PLATINUM' : totalSpent >= 50000 ? 'GOLD PROSPECT' : 'SHOWROOM VIP',
-            totalSpent,
-            Math.floor(totalSpent / 100)
-          ]);
-        } catch (enrollErr) {
-          console.warn('[Greeting] Auto-enrollment note:', (enrollErr as any).message);
-        }
+        // Auto-enroll new or returning customer into VIP Roster via domain event
+        const clientId = `bcl-${uuidv4().slice(0, 8)}`;
+        emitDomainEvent('npl.vip.auto_enroll', {
+          client_id: clientId,
+          customer_name: customer_name?.trim() || 'Walk-In Customer',
+          customer_phone: cleanPhone,
+          branch_code: req.user?.branch_id || targetBranchId,
+          vip_tier: totalSpent >= 150000 ? 'PLATINUM' : totalSpent >= 50000 ? 'GOLD PROSPECT' : 'SHOWROOM VIP',
+          source: 'SHOWROOM_WALKIN',
+          historical_spend: totalSpent,
+          loyalty_points_balance: Math.floor(totalSpent / 100)
+        });
       }
     }
 
@@ -272,13 +271,10 @@ export const lookupCustomerByPhone = async (req: AuthRequest, res: Response) => 
     // Check Customer Master first
     let masterClient: any = null;
     try {
-      const [mRows]: any = await pool.query(
-        `SELECT * FROM imago_npl_db.npl_branch_vip_clients WHERE customer_phone = ? OR customer_phone LIKE ? LIMIT 1`,
-        [cleanPhone, `%${cleanPhone}`]
-      );
+      const mRows = await fetchNplVipClients({ phone: cleanPhone }, extractAuthHeader(req));
       masterClient = mRows[0] || null;
     } catch {
-      // ignore cross-db error if database not reachable
+      // ignore service error if NPL service not reachable
     }
 
     const [visits]: any = await pool.query(`
@@ -806,12 +802,8 @@ export const getGreetingTerminals = async (req: AuthRequest, res: Response) => {
     let query = `
       SELECT 
         t.*,
-        b.name as branch_name,
-        b.city,
-        b.state,
         c.campaign_name as assigned_campaign_name,
         c.welcome_headline as assigned_campaign_headline,
-        u.full_name as greeter_name,
         CASE 
           WHEN t.last_heartbeat_at >= NOW() - INTERVAL 15 MINUTE THEN 'ONLINE'
           WHEN t.last_heartbeat_at >= NOW() - INTERVAL 120 MINUTE THEN 'STANDBY'
@@ -823,9 +815,7 @@ export const getGreetingTerminals = async (req: AuthRequest, res: Response) => {
           WHERE gl.terminal_id = t.id AND DATE(gl.greeted_at) = CURDATE()
         ) as today_intakes_count
       FROM retail_greeting_terminals t
-      LEFT JOIN imago_org_db.branches b ON t.branch_id = b.id
       LEFT JOIN retail_greeting_ho_campaigns c ON t.active_ho_campaign_id = c.id
-      LEFT JOIN imago_iam_db.users u ON t.active_greeter_id = u.id
       WHERE 1=1
     `;
     const params: any[] = [];
@@ -834,9 +824,31 @@ export const getGreetingTerminals = async (req: AuthRequest, res: Response) => {
       params.push(targetBranchId);
     }
 
-    query += ' ORDER BY b.name ASC, t.terminal_code ASC';
+    query += ' ORDER BY t.terminal_code ASC';
 
-    const [rows]: any = await pool.query(query, params);
+    const authHeader = extractAuthHeader(req);
+    const [[rawRows], branches, users]: any = await Promise.all([
+      pool.query(query, params),
+      fetchOrgBranches(authHeader),
+      fetchOrgUsers(authHeader)
+    ]);
+
+    const rows = rawRows
+      .map((r: any) => {
+        const br = findBranchInList(branches, r.branch_id);
+        const usr = findUserInList(users, r.active_greeter_id);
+        return {
+          ...r,
+          branch_name: br?.name || null,
+          city: br?.city || null,
+          state: br?.state || null,
+          greeter_name: usr?.full_name || null
+        };
+      })
+      .sort((a: any, b: any) =>
+        String(a.branch_name || '').localeCompare(String(b.branch_name || '')) ||
+        String(a.terminal_code || '').localeCompare(String(b.terminal_code || ''))
+      );
     res.json({ success: true, data: rows });
   } catch (error: any) {
     res.status(500).json({ success: false, message: 'Failed to fetch greeting terminals', error: error.message });
@@ -977,54 +989,71 @@ export const getFleetOverview = async (req: AuthRequest, res: Response) => {
       params.push(req.user.branch_id);
     }
 
-    const [rows]: any = await pool.query(`
-      SELECT 
-        t.id as terminal_id,
-        t.branch_id,
-        COALESCE(b.name, 'Flagship Showroom') as branch_name,
-        COALESCE(b.city, 'Bengaluru') as city,
-        COALESCE(b.state, 'Karnataka') as state,
-        t.terminal_code,
-        t.device_name,
-        t.device_model,
-        t.floor_zone,
-        t.last_heartbeat_at,
-        t.paired_setup_pin,
-        t.active_ho_campaign_id,
-        CASE 
-          WHEN t.last_heartbeat_at >= NOW() - INTERVAL 15 MINUTE THEN 'ONLINE'
-          WHEN t.last_heartbeat_at >= NOW() - INTERVAL 120 MINUTE THEN 'STANDBY'
-          ELSE 'OFFLINE'
-        END as connectivity_status,
-        COALESCE(tc.campaign_name, def_c.campaign_name) as active_campaign_name,
-        bm.name as active_brand_name,
-        COALESCE(tc.welcome_headline, def_c.welcome_headline) as welcome_headline,
-        COALESCE(tc.media_type, def_c.media_type) as media_type,
-        COALESCE(tc.media_url, def_c.media_url) as media_url,
-        COALESCE(tc.banner_image_url, def_c.banner_image_url) as banner_image_url,
-        COALESCE(tc.thumbnail_url, def_c.thumbnail_url) as thumbnail_url,
-        COALESCE(tc.intake_questions_json, def_c.intake_questions_json) as intake_questions_json,
-        u.full_name as greeter_name,
-        (
-          SELECT COUNT(*) 
-          FROM retail_greeting_logs gl 
-          WHERE gl.terminal_id = t.id AND DATE(gl.greeted_at) = CURDATE()
-        ) as today_intakes_count
-      FROM retail_greeting_terminals t
-      LEFT JOIN imago_org_db.branches b ON t.branch_id = b.id
-      LEFT JOIN retail_greeting_ho_campaigns tc ON t.active_ho_campaign_id = tc.id
-      LEFT JOIN (
-        SELECT id, campaign_name, target_brand_priority_id, welcome_headline, media_type, media_url, banner_image_url, thumbnail_url, intake_questions_json
-        FROM retail_greeting_ho_campaigns
-        WHERE is_active = TRUE AND CURDATE() BETWEEN start_date AND end_date
-        ORDER BY created_at DESC
-        LIMIT 1
-      ) def_c ON t.active_ho_campaign_id IS NULL
-      LEFT JOIN retail_brand_master bm ON COALESCE(tc.target_brand_priority_id, def_c.target_brand_priority_id) = bm.id
-      LEFT JOIN imago_iam_db.users u ON t.active_greeter_id = u.id
-      ${branchFilter}
-      ORDER BY b.name ASC, t.terminal_code ASC
-    `, params);
+    const authHeader = extractAuthHeader(req);
+    const [[rawFleetRows], branches, users]: any = await Promise.all([
+      pool.query(`
+        SELECT 
+          t.id as terminal_id,
+          t.branch_id,
+          t.terminal_code,
+          t.device_name,
+          t.device_model,
+          t.floor_zone,
+          t.last_heartbeat_at,
+          t.paired_setup_pin,
+          t.active_ho_campaign_id,
+          t.active_greeter_id,
+          CASE 
+            WHEN t.last_heartbeat_at >= NOW() - INTERVAL 15 MINUTE THEN 'ONLINE'
+            WHEN t.last_heartbeat_at >= NOW() - INTERVAL 120 MINUTE THEN 'STANDBY'
+            ELSE 'OFFLINE'
+          END as connectivity_status,
+          COALESCE(tc.campaign_name, def_c.campaign_name) as active_campaign_name,
+          bm.name as active_brand_name,
+          COALESCE(tc.welcome_headline, def_c.welcome_headline) as welcome_headline,
+          COALESCE(tc.media_type, def_c.media_type) as media_type,
+          COALESCE(tc.media_url, def_c.media_url) as media_url,
+          COALESCE(tc.banner_image_url, def_c.banner_image_url) as banner_image_url,
+          COALESCE(tc.thumbnail_url, def_c.thumbnail_url) as thumbnail_url,
+          COALESCE(tc.intake_questions_json, def_c.intake_questions_json) as intake_questions_json,
+          (
+            SELECT COUNT(*) 
+            FROM retail_greeting_logs gl 
+            WHERE gl.terminal_id = t.id AND DATE(gl.greeted_at) = CURDATE()
+          ) as today_intakes_count
+        FROM retail_greeting_terminals t
+        LEFT JOIN retail_greeting_ho_campaigns tc ON t.active_ho_campaign_id = tc.id
+        LEFT JOIN (
+          SELECT id, campaign_name, target_brand_priority_id, welcome_headline, media_type, media_url, banner_image_url, thumbnail_url, intake_questions_json
+          FROM retail_greeting_ho_campaigns
+          WHERE is_active = TRUE AND CURDATE() BETWEEN start_date AND end_date
+          ORDER BY created_at DESC
+          LIMIT 1
+        ) def_c ON t.active_ho_campaign_id IS NULL
+        LEFT JOIN retail_brand_master bm ON COALESCE(tc.target_brand_priority_id, def_c.target_brand_priority_id) = bm.id
+        ${branchFilter}
+        ORDER BY t.terminal_code ASC
+      `, params),
+      fetchOrgBranches(authHeader),
+      fetchOrgUsers(authHeader)
+    ]);
+
+    const rows = rawFleetRows
+      .map((r: any) => {
+        const br = findBranchInList(branches, r.branch_id);
+        const usr = findUserInList(users, r.active_greeter_id);
+        return {
+          ...r,
+          branch_name: br?.name || 'Flagship Showroom',
+          city: br?.city || 'Bengaluru',
+          state: br?.state || 'Karnataka',
+          greeter_name: usr?.full_name || null
+        };
+      })
+      .sort((a: any, b: any) =>
+        String(a.branch_name || '').localeCompare(String(b.branch_name || '')) ||
+        String(a.terminal_code || '').localeCompare(String(b.terminal_code || ''))
+      );
 
     // Compute fleet metrics
     const totalTerminals = rows.length;

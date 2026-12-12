@@ -1,6 +1,6 @@
 import { Response, NextFunction } from 'express';
 import { AuthRequest } from './auth';
-import { pool } from '../config/db';
+import { extractAuthHeader, fetchOrgBranches, fetchOrgUsers, findBranchInList, findUserInList } from '../utils/serviceClients';
 
 export interface ScopeResolution {
   targetBranchId: string | null;
@@ -54,14 +54,12 @@ export async function resolveBranchScope(
 
   if (requestedBranchId && requestedBranchId !== 'ALL' && requestedBranchId !== 'undefined' && requestedBranchId !== 'null') {
     try {
-      const [bRows]: any = await pool.query(
-        'SELECT id, code, name FROM imago_org_db.branches WHERE id = ? OR code = ? LIMIT 1',
-        [requestedBranchId, requestedBranchId]
-      );
-      if (bRows && bRows.length > 0) {
-        resolvedBranchId = bRows[0].id;
-        resolvedBranchName = bRows[0].name;
-        resolvedBranchCode = bRows[0].code;
+      const branches = await fetchOrgBranches(extractAuthHeader(req));
+      const match = findBranchInList(branches, requestedBranchId);
+      if (match) {
+        resolvedBranchId = match.id;
+        resolvedBranchName = match.name;
+        resolvedBranchCode = match.code;
       } else {
         resolvedBranchId = String(requestedBranchId);
       }
@@ -81,17 +79,15 @@ export async function resolveBranchScope(
   }
 
   // Non-global users: Resolve assigned branch ID
-  let userBranchId = req.user?.branch_id || null;
+  let userBranchId = req.user?.branch_id || (req.headers['x-user-branch-id'] as string) || null;
 
-  // Fallback lookup if not present on token
+  // Fallback lookup if not present on token or headers
   if (!userBranchId && req.user?.id) {
     try {
-      const [rows]: any = await pool.query(
-        'SELECT branch_id FROM imago_iam_db.users WHERE id = ? LIMIT 1',
-        [req.user.id]
-      );
-      if (rows && rows.length > 0 && rows[0].branch_id) {
-        userBranchId = rows[0].branch_id;
+      const users = await fetchOrgUsers(extractAuthHeader(req));
+      const match = findUserInList(users, req.user.id);
+      if (match && match.branch_id) {
+        userBranchId = match.branch_id;
         if (req.user) req.user.branch_id = userBranchId;
       }
     } catch (err) {
@@ -105,13 +101,11 @@ export async function resolveBranchScope(
 
   if (userBranchId) {
     try {
-      const [bRows]: any = await pool.query(
-        'SELECT name, code FROM imago_org_db.branches WHERE id = ? LIMIT 1',
-        [userBranchId]
-      );
-      if (bRows && bRows.length > 0) {
-        branchName = bRows[0].name;
-        branchCode = bRows[0].code;
+      const branches = await fetchOrgBranches(extractAuthHeader(req));
+      const match = findBranchInList(branches, userBranchId);
+      if (match) {
+        branchName = match.name;
+        branchCode = match.code;
       }
     } catch (err) {
       console.warn('[RBAC Scope] Branch name lookup failed:', err);
