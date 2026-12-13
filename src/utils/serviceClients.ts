@@ -28,6 +28,7 @@ function getCached<T>(key: string): T | null {
 }
 
 function setCached<T>(key: string, data: T, ttlMs: number = CACHE_TTL_MS): T {
+  if (Array.isArray(data) && data.length === 0) return data;
   cache.set(key, { data, expiresAt: Date.now() + ttlMs });
   return data;
 }
@@ -87,9 +88,11 @@ function extractArray(payload: any): any[] {
 // ORG & IAM SERVICES (Branches, Users, RBAC Permissions)
 // ============================================================================
 
-export async function fetchOrgBranches(authHeader?: string): Promise<any[]> {
-  const cached = getCached<any[]>('org:branches');
-  if (cached && cached.length > 0) return cached;
+export async function fetchOrgBranches(authHeader?: string, forceRefresh: boolean = false): Promise<any[]> {
+  if (!forceRefresh) {
+    const cached = getCached<any[]>('org:branches');
+    if (cached && cached.length > 0) return cached;
+  }
   const res = await fetchJson<any>(`${ORG_SERVICE_URL}/api/org/internal/branches`, { authHeader });
   const rows = extractArray(res);
   if (rows.length > 0) {
@@ -110,9 +113,11 @@ export function findBranchInList(branches: any[], branchIdOrCode: string | null 
   );
 }
 
-export async function fetchOrgUsers(authHeader?: string): Promise<any[]> {
-  const cached = getCached<any[]>('org:users');
-  if (cached && cached.length > 0) return cached;
+export async function fetchOrgUsers(authHeader?: string, forceRefresh: boolean = false): Promise<any[]> {
+  if (!forceRefresh) {
+    const cached = getCached<any[]>('org:users');
+    if (cached && cached.length > 0) return cached;
+  }
   const res = await fetchJson<any>(`${ORG_SERVICE_URL}/api/org/internal/users`, { authHeader });
   const rows = extractArray(res);
   if (rows.length > 0) {

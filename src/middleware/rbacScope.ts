@@ -54,8 +54,13 @@ export async function resolveBranchScope(
 
   if (requestedBranchId && requestedBranchId !== 'ALL' && requestedBranchId !== 'undefined' && requestedBranchId !== 'null') {
     try {
-      const branches = await fetchOrgBranches(extractAuthHeader(req));
-      const match = findBranchInList(branches, requestedBranchId);
+      const authHeader = extractAuthHeader(req);
+      let branches = await fetchOrgBranches(authHeader);
+      let match = findBranchInList(branches, requestedBranchId);
+      if (!match) {
+        branches = await fetchOrgBranches(authHeader, true);
+        match = findBranchInList(branches, requestedBranchId);
+      }
       if (match) {
         resolvedBranchId = match.id;
         resolvedBranchName = match.name;
@@ -84,8 +89,13 @@ export async function resolveBranchScope(
   // Fallback lookup if not present on token or headers
   if (!userBranchId && req.user?.id) {
     try {
-      const users = await fetchOrgUsers(extractAuthHeader(req));
-      const match = findUserInList(users, req.user.id);
+      const authHeader = extractAuthHeader(req);
+      let users = await fetchOrgUsers(authHeader);
+      let match = findUserInList(users, req.user.id);
+      if (!match) {
+        users = await fetchOrgUsers(authHeader, true);
+        match = findUserInList(users, req.user.id);
+      }
       if (match && match.branch_id) {
         userBranchId = match.branch_id;
         if (req.user) req.user.branch_id = userBranchId;
@@ -101,8 +111,13 @@ export async function resolveBranchScope(
 
   if (userBranchId) {
     try {
-      const branches = await fetchOrgBranches(extractAuthHeader(req));
-      const match = findBranchInList(branches, userBranchId);
+      const authHeader = extractAuthHeader(req);
+      let branches = await fetchOrgBranches(authHeader);
+      let match = findBranchInList(branches, userBranchId);
+      if (!match) {
+        branches = await fetchOrgBranches(authHeader, true);
+        match = findBranchInList(branches, userBranchId);
+      }
       if (match) {
         branchName = match.name;
         branchCode = match.code;
