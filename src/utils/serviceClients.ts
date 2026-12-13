@@ -89,10 +89,13 @@ function extractArray(payload: any): any[] {
 
 export async function fetchOrgBranches(authHeader?: string): Promise<any[]> {
   const cached = getCached<any[]>('org:branches');
-  if (cached) return cached;
+  if (cached && cached.length > 0) return cached;
   const res = await fetchJson<any>(`${ORG_SERVICE_URL}/api/org/internal/branches`, { authHeader });
   const rows = extractArray(res);
-  return setCached('org:branches', rows, CACHE_TTL_MS);
+  if (rows.length > 0) {
+    return setCached('org:branches', rows, CACHE_TTL_MS);
+  }
+  return rows;
 }
 
 export function findBranchInList(branches: any[], branchIdOrCode: string | null | undefined): any | null {
@@ -109,10 +112,13 @@ export function findBranchInList(branches: any[], branchIdOrCode: string | null 
 
 export async function fetchOrgUsers(authHeader?: string): Promise<any[]> {
   const cached = getCached<any[]>('org:users');
-  if (cached) return cached;
+  if (cached && cached.length > 0) return cached;
   const res = await fetchJson<any>(`${ORG_SERVICE_URL}/api/org/internal/users`, { authHeader });
   const rows = extractArray(res);
-  return setCached('org:users', rows, CACHE_TTL_MS);
+  if (rows.length > 0) {
+    return setCached('org:users', rows, CACHE_TTL_MS);
+  }
+  return rows;
 }
 
 export function findUserInList(users: any[], userIdOrCode: string | null | undefined): any | null {
