@@ -439,6 +439,7 @@ export const createProduct = async (req: Request, res: Response) => {
       model_name,
       sku_code,
       default_variant,
+      variant_attributes_json,
       tracking_type = 'SERIALIZED_IMEI',
       hsn_code = '85171300',
       gst_rate_pct = 18.00,
@@ -504,11 +505,17 @@ export const createProduct = async (req: Request, res: Response) => {
     const gdResale = grade_d_resale_price !== undefined ? parseFloat(grade_d_resale_price) : 0;
 
     const targetBuyback = is_buyback_allowed !== undefined ? (is_buyback_allowed === true || is_buyback_allowed === 1 || is_buyback_allowed === 'true') : true;
+    let parsedVariantAttrs: any = null;
+    if (variant_attributes_json && typeof variant_attributes_json === 'object') {
+      parsedVariantAttrs = Object.keys(variant_attributes_json).length > 0 ? variant_attributes_json : null;
+    } else if (typeof variant_attributes_json === 'string' && variant_attributes_json.trim()) {
+      try { parsedVariantAttrs = JSON.parse(variant_attributes_json); } catch { parsedVariantAttrs = null; }
+    }
 
     const id = uuidv4();
     await pool.query(
-      `INSERT INTO retail_product_master (id, brand_id, brand_name, category_id, category_name, model_name, sku_code, default_variant, tracking_type, hsn_code, gst_rate_pct, msrp, cost_price, default_min_stock, default_reorder_point, default_target_max, grade_a_price, grade_b_price, grade_c_price, grade_d_price, grade_a_resale_price, grade_b_resale_price, grade_c_resale_price, grade_d_resale_price, is_active, is_buyback_allowed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO retail_product_master (id, brand_id, brand_name, category_id, category_name, model_name, sku_code, default_variant, variant_attributes_json, tracking_type, hsn_code, gst_rate_pct, msrp, cost_price, default_min_stock, default_reorder_point, default_target_max, grade_a_price, grade_b_price, grade_c_price, grade_d_price, grade_a_resale_price, grade_b_resale_price, grade_c_resale_price, grade_d_resale_price, is_active, is_buyback_allowed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         brand_id,
@@ -518,6 +525,7 @@ export const createProduct = async (req: Request, res: Response) => {
         model_name.trim(),
         finalSku,
         default_variant || null,
+        parsedVariantAttrs ? JSON.stringify(parsedVariantAttrs) : null,
         tracking_type,
         hsn_code,
         targetGst,
@@ -550,6 +558,7 @@ export const createProduct = async (req: Request, res: Response) => {
         brandName,
         categoryCode: catCode,
         modelName: model_name + (default_variant ? ' ' + default_variant : ''),
+        variantAttributesJson: parsedVariantAttrs,
         trackingType: tracking_type,
         hsnCode: hsn_code,
         gstRatePct: targetGst,
@@ -582,6 +591,7 @@ export const updateProduct = async (req: Request, res: Response) => {
       model_name,
       sku_code,
       default_variant,
+      variant_attributes_json,
       tracking_type,
       hsn_code,
       gst_rate_pct,
@@ -633,6 +643,19 @@ export const updateProduct = async (req: Request, res: Response) => {
     const finalTargetMax = default_target_max !== undefined ? Math.max(finalReorderPoint, parseInt(default_target_max, 10) || 0) : Number(existing[0].default_target_max || 0);
     const finalModel = model_name !== undefined ? model_name : existing[0].model_name;
     const finalVariant = default_variant !== undefined ? default_variant : existing[0].default_variant;
+    let finalVariantAttrs: any = existing[0].variant_attributes_json ?? null;
+    if (typeof finalVariantAttrs === 'string') {
+      try { finalVariantAttrs = JSON.parse(finalVariantAttrs); } catch { finalVariantAttrs = null; }
+    }
+    if (variant_attributes_json !== undefined) {
+      if (variant_attributes_json && typeof variant_attributes_json === 'object') {
+        finalVariantAttrs = Object.keys(variant_attributes_json).length > 0 ? variant_attributes_json : null;
+      } else if (typeof variant_attributes_json === 'string' && variant_attributes_json.trim()) {
+        try { finalVariantAttrs = JSON.parse(variant_attributes_json); } catch {}
+      } else {
+        finalVariantAttrs = null;
+      }
+    }
 
     const finalGaBuy = grade_a_price !== undefined ? parseFloat(grade_a_price) : existing[0].grade_a_price;
     const finalGbBuy = grade_b_price !== undefined ? parseFloat(grade_b_price) : existing[0].grade_b_price;
@@ -652,6 +675,7 @@ export const updateProduct = async (req: Request, res: Response) => {
            model_name = COALESCE(?, model_name),
            sku_code = COALESCE(?, sku_code),
            default_variant = COALESCE(?, default_variant),
+           variant_attributes_json = ?,
            tracking_type = COALESCE(?, tracking_type),
            hsn_code = COALESCE(?, hsn_code),
            gst_rate_pct = COALESCE(?, gst_rate_pct),
@@ -679,6 +703,7 @@ export const updateProduct = async (req: Request, res: Response) => {
         finalModel,
         finalSku,
         finalVariant,
+        finalVariantAttrs ? JSON.stringify(finalVariantAttrs) : null,
         finalTracking,
         finalHsn,
         finalGst,
@@ -712,6 +737,7 @@ export const updateProduct = async (req: Request, res: Response) => {
         brandName,
         categoryCode,
         modelName: finalModel + (finalVariant ? ' ' + finalVariant : ''),
+        variantAttributesJson: finalVariantAttrs,
         trackingType: finalTracking,
         hsnCode: finalHsn,
         gstRatePct: finalGst,

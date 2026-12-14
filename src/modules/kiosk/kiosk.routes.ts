@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   getCatalog,
+  suggestAssetFromSkusController,
   compareModels,
   get3DModelBySku,
   getInventoryPricing,
@@ -32,6 +33,7 @@ const router = Router();
 // 1. Digital Showroom Catalog & Multi-Device Comparison
 router.get('/kiosk/categories', optionalAuthenticateJwt, getKioskCategoriesController);
 router.get('/kiosk/catalog', optionalAuthenticateJwt, getCatalog);
+router.post('/kiosk/catalog/suggest-asset', optionalAuthenticateJwt, suggestAssetFromSkusController);
 router.get('/kiosk/compare', optionalAuthenticateJwt, compareModels);
 router.get('/kiosk/models/3d/:sku', optionalAuthenticateJwt, get3DModelBySku);
 router.get('/kiosk/inventory/pricing', optionalAuthenticateJwt, getInventoryPricing);

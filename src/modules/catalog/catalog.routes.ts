@@ -82,7 +82,8 @@ router.get('/internal/catalog-snapshot', async (req, res) => {
               COALESCE(p.cost_price, 0) AS costPriceTarget,
               COALESCE(p.default_min_stock, 0) AS defaultMinStock,
               COALESCE(p.default_reorder_point, 0) AS defaultReorderPoint,
-              COALESCE(p.default_target_max, 0) AS defaultTargetMax
+              COALESCE(p.default_target_max, 0) AS defaultTargetMax,
+              p.variant_attributes_json AS variantAttributesJson
        FROM retail_product_master p
        LEFT JOIN retail_category_master c ON c.id = p.category_id
        WHERE p.sku_code IS NOT NULL AND p.sku_code <> ''`
@@ -110,7 +111,8 @@ router.get('/internal/skus/:skuCode', async (req, res) => {
               COALESCE(p.cost_price, 0) AS costPriceTarget,
               COALESCE(p.default_min_stock, 0) AS defaultMinStock,
               COALESCE(p.default_reorder_point, 0) AS defaultReorderPoint,
-              COALESCE(p.default_target_max, 0) AS defaultTargetMax
+              COALESCE(p.default_target_max, 0) AS defaultTargetMax,
+              p.variant_attributes_json AS variantAttributesJson
        FROM retail_product_master p
        LEFT JOIN retail_category_master c ON c.id = p.category_id
        WHERE UPPER(p.sku_code) = UPPER(?) LIMIT 1`,

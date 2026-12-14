@@ -6,13 +6,30 @@ import { CartTransferService } from './cart-transfer.service';
 export async function getCatalog(req: Request, res: Response): Promise<void> {
   try {
     const category = req.query.category as string | undefined;
-    const catalog = await KioskService.getCatalog(category);
+    const branchId = (req.query.branch_id || req.query.branchId) as string | undefined;
+    const kioskId = (req.query.kiosk_id || req.query.kioskId) as string | undefined;
+    const result = await KioskService.getCatalogWithBranch(category, branchId, kioskId);
     res.json({
       success: true,
-      count: catalog.length,
-      data: catalog,
+      count: result.items.length,
+      data: result.items,
+      branchContext: result.branchContext,
       timestamp: new Date().toISOString()
     });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+export async function suggestAssetFromSkusController(req: Request, res: Response): Promise<void> {
+  try {
+    const skuCodes = Array.isArray(req.body?.skuCodes) ? req.body.skuCodes : [];
+    if (skuCodes.length === 0) {
+      res.status(400).json({ success: false, error: 'skuCodes array is required.' });
+      return;
+    }
+    const suggestion = await KioskService.suggestAssetFromSkus(skuCodes);
+    res.json({ success: true, data: suggestion });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -277,8 +294,9 @@ export async function getAllProductsController(req: Request, res: Response): Pro
     const brand = req.query.brand as string | undefined;
     const search = req.query.search as string | undefined;
     const includeInactive = req.query.includeInactive === 'true' || req.query.include_inactive === 'true';
+    const branchId = (req.query.branch_id || req.query.branchId) as string | undefined;
 
-    const products = await KioskService.getAllProducts({ category, brand, search, includeInactive });
+    const products = await KioskService.getAllProducts({ category, brand, search, includeInactive, branchId });
     res.json({
       success: true,
       count: products.length,

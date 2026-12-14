@@ -1,9 +1,23 @@
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { ComparisonEngine, SpecData } from './comparison.engine';
+import { emitDomainEvent } from '../../utils/serviceClients';
+import {
+  generateKioskAssetIdentity,
+  groupSkusIntoVariants,
+  parseColorMeta,
+  parseStorageTier,
+  SkuMasterInput,
+  VariantMatrixCell
+} from './variantGrouper';
+
+const INVENTORY_URL = process.env.INVENTORY_SERVICE_URL || 'http://127.0.0.1:4013';
 
 export interface ProductCatalogItem {
+  kioskAssetId?: string;
   sku: string;
+  productFamilyKey?: string | null;
+  linkedSkuCodes?: string[];
   modelName: string;
   brand: string;
   category: string;
@@ -28,6 +42,8 @@ export interface ProductCatalogItem {
     heroImageUrl?: string;
     frameUrls?: string[];
   }>;
+  variantMatrix?: Record<string, Record<string, VariantMatrixCell>>;
+  branchStockTotal?: number;
   materialsPbrConfig?: any;
   defaultCameraAngle?: any;
   storageVariants: Array<{
@@ -42,22 +58,87 @@ export interface ProductCatalogItem {
   isActive?: boolean;
 }
 
+export interface KioskBranchContext {
+  branchId: string | null;
+  branchCode: string | null;
+  branchName: string;
+}
+
 export class KioskService {
+  private static skuMasterCache: { expiresAt: number; rows: SkuMasterInput[] } = { expiresAt: 0, rows: [] };
+  private static vaultStockCache = new Map<string, { expiresAt: number; data: { branchId: string | null; branchCode: string | null; branchName: string; stockBySku: Record<string, number> } }>();
+
+  public static invalidateCaches(): void {
+    this.skuMasterCache = { expiresAt: 0, rows: [] };
+    this.vaultStockCache.clear();
+  }
+
+  private static async fetchSkuMasterRows(): Promise<SkuMasterInput[]> {
+    if (Date.now() < this.skuMasterCache.expiresAt && this.skuMasterCache.rows.length > 0) {
+      return this.skuMasterCache.rows;
+    }
+    try {
+      const res = await fetch(`${INVENTORY_URL}/api/inventory/internal/skus`, { signal: AbortSignal.timeout(4000) });
+      const json: any = await res.json();
+      if (json?.success && Array.isArray(json.data)) {
+        this.skuMasterCache = { expiresAt: Date.now() + 30_000, rows: json.data };
+        return json.data;
+      }
+    } catch {
+      // Fallback to direct DB query if inventory HTTP is temporarily unavailable
+    }
+    try {
+      const [rows]: any = await pool.query(
+        'SELECT sku_code, brand_name, category_code, model_name, variant_attributes_json, mrp FROM imago_inventory_db.inv_catalog_skus LIMIT 500'
+      );
+      this.skuMasterCache = { expiresAt: Date.now() + 30_000, rows: rows || [] };
+      return rows || [];
+    } catch {
+      return [];
+    }
+  }
+
+  private static async fetchVaultStock(
+    branchRef?: string | null,
+    skus?: string[]
+  ): Promise<{ branchId: string | null; branchCode: string | null; branchName: string; stockBySku: Record<string, number> }> {
+    const cacheKey = `${branchRef || 'ALL'}:${(skus || []).slice().sort().join(',')}`;
+    const cached = this.vaultStockCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) return cached.data;
+
+    try {
+      const qs = new URLSearchParams();
+      if (branchRef) qs.set('branch_id', branchRef);
+      if (skus && skus.length > 0) qs.set('skus', skus.join(','));
+      const res = await fetch(`${INVENTORY_URL}/api/inventory/internal/vault-stock?${qs.toString()}`, {
+        signal: AbortSignal.timeout(4000)
+      });
+      const json: any = await res.json();
+      if (json?.success && json.data) {
+        const out = {
+          branchId: json.data.branchId || branchRef || null,
+          branchCode: json.data.branchCode || branchRef || null,
+          branchName: json.data.branchName || 'Showroom',
+          stockBySku: json.data.stockBySku || {}
+        };
+        this.vaultStockCache.set(cacheKey, { expiresAt: Date.now() + 15_000, data: out });
+        return out;
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+    return { branchId: branchRef || null, branchCode: branchRef || null, branchName: 'Showroom', stockBySku: {} };
+  }
+
   /**
    * Helper to format a raw DB join row into a ProductCatalogItem
    */
   private static mapRowToProduct(r: any): ProductCatalogItem {
     const isLaptop = r.category === 'Laptops' || r.category === 'Laptops & Computing';
-    const mrp = Number(r.mrp_price) > 0 
-      ? Number(r.mrp_price) 
-      : (isLaptop ? (r.sku.includes('APPLE') ? 249900 : 219900) : (r.sku.includes('APPLE') ? 144900 : 134900));
-    
-    const discount = Number(r.discount_amount) > 0 
-      ? Number(r.discount_amount) 
-      : (isLaptop ? 12000 : 8000);
-      
-    const bankCashback = Number(r.bank_cashback_amount) > 0 ? Number(r.bank_cashback_amount) : 6000;
-    const tradeinBonus = Number(r.tradein_bonus_amount) > 0 ? Number(r.tradein_bonus_amount) : 8000;
+    const mrp = Number(r.mrp_price || 0);
+    const discount = Number(r.discount_amount || 0);
+    const bankCashback = Number(r.bank_cashback_amount || 0);
+    const tradeinBonus = Number(r.tradein_bonus_amount || 0);
     const effectivePrice = Math.max(0, mrp - discount - bankCashback - tradeinBonus);
     const monthlyEmi = Math.round(effectivePrice / 24);
 
@@ -69,8 +150,8 @@ export class KioskService {
         name: s.name || 'Showroom Finish',
         hex: s.hex || '#64748b',
         albedo_color: s.albedo_color || s.albedoColor,
-        in_stock: s.in_stock !== undefined ? Boolean(s.in_stock) : true,
-        stock_count: Number(s.stock_count || s.stockCount || 5),
+        in_stock: s.in_stock !== undefined ? Boolean(s.in_stock) : false,
+        stock_count: Number(s.stock_count || s.stockCount || 0),
         badge: s.badge || '',
         heroImageUrl: s.hero_image_url || s.heroImageUrl || '',
         frameUrls: Array.isArray(s.frame_urls) ? s.frame_urls : (Array.isArray(s.frameUrls) ? s.frameUrls : [])
@@ -132,8 +213,19 @@ export class KioskService {
       defaultCameraAngle = null;
     }
 
+    let linkedSkuCodes: string[] = [];
+    try {
+      const rawLinked = typeof r.linked_sku_codes === 'string' ? JSON.parse(r.linked_sku_codes) : r.linked_sku_codes;
+      if (Array.isArray(rawLinked)) linkedSkuCodes = rawLinked.filter(Boolean);
+    } catch {
+      linkedSkuCodes = [];
+    }
+
     return {
-      sku: r.sku,
+      kioskAssetId: r.kiosk_asset_id || r.asset_id || undefined,
+      sku: r.sku || linkedSkuCodes[0] || r.kiosk_asset_id || r.asset_id || 'KIOSK-SKU',
+      productFamilyKey: r.product_family_key || null,
+      linkedSkuCodes,
       modelName: r.model_name,
       brand: r.brand,
       category: r.category,
@@ -186,13 +278,88 @@ export class KioskService {
     };
   }
 
+  private static async enrichItemsWithVaultAndVariants(
+    items: ProductCatalogItem[],
+    branchRef?: string | null
+  ): Promise<{ branchId: string | null; branchCode: string | null; branchName: string }> {
+    const allLinkedCodes = Array.from(
+      new Set(items.flatMap((it) => (it.linkedSkuCodes && it.linkedSkuCodes.length > 0 ? it.linkedSkuCodes : [it.sku])))
+    );
+    const [skuMasterRows, vaultStock] = await Promise.all([
+      this.fetchSkuMasterRows(),
+      this.fetchVaultStock(branchRef, allLinkedCodes)
+    ]);
+    const skuMap = new Map(skuMasterRows.map((s) => [s.sku_code, s]));
+
+    for (const item of items) {
+      const codes = item.linkedSkuCodes && item.linkedSkuCodes.length > 0 ? item.linkedSkuCodes : [];
+      const matchedSkus = codes.map((c) => skuMap.get(c)).filter(Boolean) as SkuMasterInput[];
+      if (matchedSkus.length > 0) {
+        const grouped = groupSkusIntoVariants(matchedSkus, vaultStock.stockBySku);
+        item.colorSwatches = grouped.colorSwatches.map((gs) => {
+          const existing = item.colorSwatches.find(
+            (es) => es.color_id === gs.color_id || es.name.toLowerCase() === gs.name.toLowerCase()
+          );
+          return {
+            ...gs,
+            albedo_color: existing?.albedo_color,
+            heroImageUrl: existing?.heroImageUrl || '',
+            frameUrls: existing?.frameUrls || []
+          };
+        });
+        item.storageVariants = grouped.storageVariants.map((sv) => ({
+          ...sv,
+          effectivePrice: Math.max(0, sv.mrpPrice - item.discountAmount - item.bankCashbackAmount - item.tradeinBonusAmount)
+        }));
+        item.variantMatrix = grouped.variantMatrix;
+        item.branchStockTotal = grouped.totalBranchStock;
+        if (!item.mrpPrice && grouped.storageVariants[0]?.mrpPrice) {
+          item.mrpPrice = grouped.storageVariants[0].mrpPrice;
+          item.effectivePrice = Math.max(0, item.mrpPrice - item.discountAmount - item.bankCashbackAmount - item.tradeinBonusAmount);
+          item.monthlyEmiAmount = Math.round(item.effectivePrice / 24);
+        }
+      } else {
+        const directStock = Number(vaultStock.stockBySku[item.sku] || 0);
+        item.branchStockTotal = directStock;
+        item.colorSwatches = item.colorSwatches.map((sw) => ({
+          ...sw,
+          in_stock: directStock > 0,
+          stock_count: directStock,
+          badge: directStock > 0 ? `${directStock} In Vault` : 'Out of Stock'
+        }));
+      }
+    }
+
+    return {
+      branchId: vaultStock.branchId,
+      branchCode: vaultStock.branchCode,
+      branchName: vaultStock.branchName
+    };
+  }
+
   /**
-   * Fetch active kiosk catalog with 3D models, swatches, and specs
+   * Fetch active kiosk catalog with 3D models, SKU Master variants, and live branch vault stock
    */
-  public static async getCatalog(category?: string): Promise<ProductCatalogItem[]> {
+  public static async getCatalogWithBranch(
+    category?: string,
+    branchRef?: string,
+    kioskId?: string
+  ): Promise<{ items: ProductCatalogItem[]; branchContext: KioskBranchContext }> {
+    let resolvedBranchRef = branchRef || null;
+    if (!resolvedBranchRef && kioskId) {
+      const [termRows]: any = await pool.query(
+        'SELECT branch_id FROM retail_kiosk_terminals WHERE terminal_code = ? OR id = ? LIMIT 1',
+        [kioskId, kioskId]
+      ).catch(() => [[]]);
+      if (termRows?.[0]?.branch_id) resolvedBranchRef = termRows[0].branch_id;
+    }
+
     let query = `
       SELECT 
+        a.id AS kiosk_asset_id,
         a.sku,
+        a.product_family_key,
+        a.linked_sku_codes,
         a.model_name,
         a.brand,
         a.category,
@@ -223,7 +390,43 @@ export class KioskService {
     query += ' ORDER BY a.brand ASC, a.model_name ASC';
 
     const [rows]: any = await pool.query(query, params);
-    return rows.map((r: any) => this.mapRowToProduct(r));
+    const items: ProductCatalogItem[] = rows.map((r: any) => this.mapRowToProduct(r));
+    const branchContext = await this.enrichItemsWithVaultAndVariants(items, resolvedBranchRef);
+
+    return { items, branchContext };
+  }
+
+  public static async getCatalog(category?: string, branchRef?: string, kioskId?: string): Promise<ProductCatalogItem[]> {
+    const res = await this.getCatalogWithBranch(category, branchRef, kioskId);
+    return res.items;
+  }
+
+  public static async suggestAssetFromSkus(skuCodes: string[]): Promise<any> {
+    const cleanCodes = Array.from(new Set((skuCodes || []).map((s) => String(s).trim()).filter(Boolean)));
+    const allSkus = await this.fetchSkuMasterRows();
+    const matched = allSkus.filter(
+      (s) => cleanCodes.includes(s.sku_code) && String(s.category_code || '').toUpperCase() !== 'SERVICE_REPAIR'
+    );
+    const primary = matched[0];
+    const [existingRows]: any = await pool.query('SELECT id FROM retail_kiosk_3d_assets');
+    const existingIds = (existingRows || []).map((r: any) => String(r.id));
+    const identity = generateKioskAssetIdentity(
+      primary?.brand_name || 'IMAGO',
+      primary?.model_name || cleanCodes[0] || 'Flagship Device',
+      existingIds
+    );
+    const grouped = groupSkusIntoVariants(matched, {});
+    return {
+      ...identity,
+      primarySku: primary?.sku_code || cleanCodes[0] || '',
+      brand: primary?.brand_name || '',
+      category: primary?.category_code || 'SMARTPHONES',
+      linkedSkuCodes: matched.map((s) => s.sku_code),
+      mrpPrice: grouped.storageVariants[0]?.mrpPrice || Number(primary?.mrp || 0),
+      colorSwatches: grouped.colorSwatches,
+      storageVariants: grouped.storageVariants,
+      variantMatrix: grouped.variantMatrix
+    };
   }
 
   /**
@@ -234,10 +437,14 @@ export class KioskService {
     brand?: string;
     search?: string;
     includeInactive?: boolean;
+    branchId?: string;
   }): Promise<ProductCatalogItem[]> {
     let query = `
       SELECT 
+        a.id AS kiosk_asset_id,
         a.sku,
+        a.product_family_key,
+        a.linked_sku_codes,
         a.model_name,
         a.brand,
         a.category,
@@ -285,7 +492,9 @@ export class KioskService {
     query += ' ORDER BY a.brand ASC, a.model_name ASC';
 
     const [rows]: any = await pool.query(query, params);
-    return rows.map((r: any) => this.mapRowToProduct(r));
+    const items: ProductCatalogItem[] = rows.map((r: any) => this.mapRowToProduct(r));
+    await this.enrichItemsWithVaultAndVariants(items, filter?.branchId || null);
+    return items;
   }
 
   /**
@@ -330,15 +539,29 @@ export class KioskService {
     try {
       await connection.beginTransaction();
 
-      const assetId = uuidv4();
+      const linkedSkuCodes: string[] = Array.isArray(data.linkedSkuCodes || data.linked_sku_codes)
+        ? Array.from(new Set((data.linkedSkuCodes || data.linked_sku_codes).map((s: any) => String(s).trim()).filter(Boolean)))
+        : [];
+      const candidateSkus = linkedSkuCodes.length > 0 ? linkedSkuCodes : (data.sku ? [String(data.sku).trim()] : []);
+      if (candidateSkus.length === 0) {
+        throw new Error('At least one canonical SKU Master code is required.');
+      }
+      const masterRows = await this.fetchSkuMasterRows();
+      const masterSet = new Set(masterRows.map((r) => String(r.sku_code).toUpperCase()));
+      const validCanonical = candidateSkus.filter((c) => masterSet.has(c.toUpperCase()));
+      if (validCanonical.length === 0) {
+        throw new Error('Selected SKU must exist in Product & SKU Master (inv_catalog_skus). Random unlinked SKUs are not permitted.');
+      }
+      const assetId = String(data.kioskAssetId || data.kiosk_asset_id || uuidv4()).slice(0, 36);
       const specId = uuidv4();
-      const sku = (data.sku || `IMAGO-${Date.now()}`).toUpperCase().trim();
+      const sku = (data.sku || validCanonical[0]).toUpperCase().trim();
+      const productFamilyKey = data.productFamilyKey || data.product_family_key || null;
 
       const colorSwatchesJson = JSON.stringify(data.colorSwatches || data.color_swatches_json || [
-        { color_id: 'default_black', name: 'Phantom Black', hex: '#1e293b', in_stock: true, stock_count: 5, badge: 'In Stock' }
+        { color_id: 'default_black', name: 'Phantom Black', hex: '#1e293b' }
       ]);
       const storageVariantsJson = JSON.stringify(data.storageVariants || data.storage_variants_json || [
-        { tier: '256GB', storage: '256 GB', mrpPrice: data.mrpPrice || 99999, price: data.mrpPrice || 99999, popular: true }
+        { tier: '256GB', storage: '256 GB', mrpPrice: data.mrpPrice || null, price: data.mrpPrice || null, popular: true }
       ]);
       const highlightsJson = JSON.stringify(data.highlights || data.highlights_json || [
         'Premium Aluminum & Glass Architecture',
@@ -354,14 +577,16 @@ export class KioskService {
 
       await connection.query(`
         INSERT INTO retail_kiosk_3d_assets (
-          id, sku, model_name, brand, category, gltf_glb_url, usdz_ar_url, file_size_bytes,
+          id, sku, product_family_key, linked_sku_codes, model_name, brand, category, gltf_glb_url, usdz_ar_url, file_size_bytes,
           polygon_count, materials_pbr_config, color_swatches_json, is_active,
           mrp_price, discount_amount, bank_cashback_amount, tradein_bonus_amount, tagline,
           storage_variants_json, highlights_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [
         assetId,
         sku,
+        productFamilyKey,
+        linkedSkuCodes.length > 0 ? JSON.stringify(linkedSkuCodes) : null,
         data.modelName || data.model_name || 'New Flagship Device',
         data.brand || 'Generic',
         data.category || 'Smartphones',
@@ -426,7 +651,39 @@ export class KioskService {
         specs.stylus_supported ? 1 : 0
       ]);
 
+      if (linkedSkuCodes.length > 0) {
+        const allSkus = await this.fetchSkuMasterRows();
+        const skuMap = new Map(allSkus.map((s) => [s.sku_code, s]));
+        for (let i = 0; i < linkedSkuCodes.length; i++) {
+          const code = linkedSkuCodes[i];
+          const meta = skuMap.get(code);
+          await connection.query(
+            `INSERT INTO retail_kiosk_asset_sku_links (id, kiosk_asset_id, sku_code, storage_label, color_name, is_primary)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE storage_label = VALUES(storage_label), color_name = VALUES(color_name), is_primary = VALUES(is_primary)`,
+            [
+              uuidv4(),
+              assetId,
+              code,
+              meta?.model_name ? parseStorageTier(meta.model_name) : null,
+              meta?.model_name ? parseColorMeta(meta.model_name).name : null,
+              i === 0 ? 1 : 0
+            ]
+          );
+        }
+      }
+
       await connection.commit();
+      this.invalidateCaches();
+      if (linkedSkuCodes.length > 0) {
+        emitDomainEvent('KIOSK_ASSET_SKU_LINKED', {
+          kioskAssetId: assetId,
+          productFamilyKey,
+          primarySku: sku,
+          linkedSkuCodes,
+          branchId: data.branchId || null
+        });
+      }
       const created = await this.getProductBySku(sku);
       return created!;
     } catch (err) {
@@ -505,6 +762,17 @@ export class KioskService {
         assetSets.push('is_active = ?');
         assetParams.push(data.isActive !== undefined ? (data.isActive ? 1 : 0) : (data.is_active ? 1 : 0));
       }
+      if (data.productFamilyKey !== undefined || data.product_family_key !== undefined) {
+        assetSets.push('product_family_key = ?');
+        assetParams.push(data.productFamilyKey || data.product_family_key || null);
+      }
+      const nextLinkedCodes: string[] | null = Array.isArray(data.linkedSkuCodes || data.linked_sku_codes)
+        ? Array.from(new Set((data.linkedSkuCodes || data.linked_sku_codes).map((s: any) => String(s).trim()).filter(Boolean)))
+        : null;
+      if (nextLinkedCodes !== null) {
+        assetSets.push('linked_sku_codes = ?');
+        assetParams.push(JSON.stringify(nextLinkedCodes));
+      }
 
       if (assetSets.length > 0) {
         assetParams.push(sku);
@@ -559,7 +827,41 @@ export class KioskService {
         }
       }
 
+      if (nextLinkedCodes !== null) {
+        const [assetRows]: any = await connection.query('SELECT id, product_family_key FROM retail_kiosk_3d_assets WHERE sku = ? LIMIT 1', [sku]);
+        const targetAssetId = assetRows?.[0]?.id;
+        if (targetAssetId) {
+          await connection.query('DELETE FROM retail_kiosk_asset_sku_links WHERE kiosk_asset_id = ?', [targetAssetId]);
+          const allSkus = await this.fetchSkuMasterRows();
+          const skuMap = new Map(allSkus.map((s) => [s.sku_code, s]));
+          for (let i = 0; i < nextLinkedCodes.length; i++) {
+            const code = nextLinkedCodes[i];
+            const meta = skuMap.get(code);
+            await connection.query(
+              `INSERT INTO retail_kiosk_asset_sku_links (id, kiosk_asset_id, sku_code, storage_label, color_name, is_primary)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+              [
+                uuidv4(),
+                targetAssetId,
+                code,
+                meta?.model_name ? parseStorageTier(meta.model_name) : null,
+                meta?.model_name ? parseColorMeta(meta.model_name).name : null,
+                i === 0 ? 1 : 0
+              ]
+            );
+          }
+          emitDomainEvent('KIOSK_ASSET_SKU_LINKED', {
+            kioskAssetId: targetAssetId,
+            productFamilyKey: assetRows?.[0]?.product_family_key || null,
+            primarySku: sku,
+            linkedSkuCodes: nextLinkedCodes,
+            branchId: data.branchId || null
+          });
+        }
+      }
+
       await connection.commit();
+      this.invalidateCaches();
       const updated = await this.getProductBySku(sku);
       if (!updated) {
         throw new Error(`Product with SKU ${sku} not found`);

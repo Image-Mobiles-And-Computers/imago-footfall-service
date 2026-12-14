@@ -10,6 +10,7 @@ import greetingRoutes from './modules/greeting/greeting.routes';
 import kioskRoutes from './modules/kiosk/kiosk.routes';
 import salesRoutes from './modules/sales-command/sales.routes';
 import { ensureWalkinEnhancements } from './database/ensureWalkinEnhancements';
+import { KioskService } from './modules/kiosk/kiosk.service';
 
 dotenv.config();
 
@@ -66,6 +67,28 @@ const server = app.listen(PORT, async () => {
   console.log(`=======================================================`);
   await testConnection();
   await ensureWalkinEnhancements();
+  try {
+    const { getEventBus } = require('@image-mobiles-and-computers/event-bus');
+    const bus = getEventBus();
+    if (typeof bus?.subscribe === 'function') {
+      const invalidationTopics = [
+        'CATALOG_SKU_CREATED',
+        'CATALOG_SKU_UPDATED',
+        'catalog.sku.upserted',
+        'INVENTORY_STOCK_ADJUSTED',
+        'POS_INVOICE_COMPLETED',
+        'pos.sale.completed',
+        'TRANSFER_RECEIVED'
+      ];
+      for (const topic of invalidationTopics) {
+        void bus.subscribe(topic, () => {
+          KioskService.invalidateCaches();
+        });
+      }
+    }
+  } catch {
+    // Event bus subscription optional if Redis is unavailable
+  }
 });
 
 export default app;
