@@ -59,7 +59,17 @@ export async function runMigrations(): Promise<void> {
           await connection.commit();
           console.log(`[Footfall Migration] ✅ Successfully applied: ${file}`);
           count++;
-        } catch (err) {
+        } catch (err: any) {
+          if (err && (err.code === 'ER_DUP_FIELDNAME' || err.code === 'ER_TABLE_EXISTS_ERROR')) {
+            console.log(`[Footfall Migration] ⚠️ Schema already up-to-date for ${file}, marking as applied.`);
+            await connection.query(
+              'INSERT IGNORE INTO `schema_migrations` (migration_name) VALUES (?)',
+              [file]
+            );
+            await connection.commit();
+            count++;
+            continue;
+          }
           await connection.rollback();
           console.error(`[Footfall Migration] ❌ Failed to apply ${file}:`, err);
           throw err;

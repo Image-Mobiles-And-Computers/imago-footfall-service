@@ -10,6 +10,8 @@ import greetingRoutes from './modules/greeting/greeting.routes';
 import kioskRoutes from './modules/kiosk/kiosk.routes';
 import salesRoutes from './modules/sales-command/sales.routes';
 import { ensureWalkinEnhancements } from './database/ensureWalkinEnhancements';
+import { runMigrations } from './database/migrate';
+import { reconcileCatalogColorsAndParity } from './database/reconcile-kiosk-colors';
 import { KioskService } from './modules/kiosk/kiosk.service';
 
 dotenv.config();
@@ -66,7 +68,9 @@ const server = app.listen(PORT, async () => {
   console.log(`📡 Database: imago_footfall_db`);
   console.log(`=======================================================`);
   await testConnection();
+  await runMigrations().catch((err) => console.warn('[Footfall Migration Warning]', err?.message || err));
   await ensureWalkinEnhancements();
+  await reconcileCatalogColorsAndParity().catch((err) => console.warn('[Footfall Parity Warning]', err?.message || err));
   try {
     const { getEventBus } = require('@image-mobiles-and-computers/event-bus');
     const bus = getEventBus();
