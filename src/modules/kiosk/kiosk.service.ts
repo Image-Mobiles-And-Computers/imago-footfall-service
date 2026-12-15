@@ -87,12 +87,13 @@ export interface KioskBranchContext {
   branchId: string | null;
   branchCode: string | null;
   branchName: string;
+  branchValid?: boolean;
 }
 
 /** Service for Digital Showroom Kiosk catalog, sessions, paging, quotes, and fleet management. */
 export class KioskService {
   private static skuMasterCache: { expiresAt: number; rows: SkuMasterInput[] } = { expiresAt: 0, rows: [] };
-  private static vaultStockCache = new Map<string, { expiresAt: number; data: { branchId: string | null; branchCode: string | null; branchName: string; stockBySku: Record<string, number> } }>();
+  private static vaultStockCache = new Map<string, { expiresAt: number; data: { branchId: string | null; branchCode: string | null; branchName: string; branchValid: boolean; stockBySku: Record<string, number> } }>();
 
   /** Clears the in-memory SKU Master (30s) and vault stock (15s) caches after mutations. */
   public static invalidateCaches(): void {
@@ -138,25 +139,34 @@ export class KioskService {
   private static async fetchVaultStock(
     branchRef?: string | null,
     skus?: string[]
-  ): Promise<{ branchId: string | null; branchCode: string | null; branchName: string; stockBySku: Record<string, number> }> {
-    const cacheKey = `${branchRef || 'ALL'}:${(skus || []).slice().sort().join(',')}`;
+  ): Promise<{ branchId: string | null; branchCode: string | null; branchName: string; branchValid: boolean; stockBySku: Record<string, number> }> {
+    const cleanBranch = branchRef ? String(branchRef).trim() : '';
+    if (!cleanBranch) {
+      return { branchId: null, branchCode: null, branchName: 'Unassigned', branchValid: false, stockBySku: {} };
+    }
+
+    const cacheKey = `${cleanBranch}:${(skus || []).slice().sort().join(',')}`;
     const cached = this.vaultStockCache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) return cached.data;
 
     try {
       const qs = new URLSearchParams();
-      if (branchRef) qs.set('branch_id', branchRef);
+      qs.set('branch_id', cleanBranch);
       if (skus && skus.length > 0) qs.set('skus', skus.join(','));
       const res = await fetch(`${INVENTORY_URL}/api/inventory/internal/vault-stock?${qs.toString()}`, {
         signal: AbortSignal.timeout(4000)
       });
       const json: any = await res.json();
       if (json?.success && json.data) {
+        const resolvedId = json.data.branchId || null;
+        const resolvedCode = json.data.branchCode || null;
+        const branchValid = Boolean(resolvedId || resolvedCode);
         const out = {
-          branchId: json.data.branchId || branchRef || null,
-          branchCode: json.data.branchCode || branchRef || null,
+          branchId: resolvedId,
+          branchCode: resolvedCode,
           branchName: json.data.branchName || 'Showroom',
-          stockBySku: json.data.stockBySku || {}
+          branchValid,
+          stockBySku: branchValid ? (json.data.stockBySku || {}) : {}
         };
         this.vaultStockCache.set(cacheKey, { expiresAt: Date.now() + 15_000, data: out });
         return out;
@@ -164,7 +174,7 @@ export class KioskService {
     } catch {
       // Non-blocking fallback
     }
-    return { branchId: branchRef || null, branchCode: branchRef || null, branchName: 'Showroom', stockBySku: {} };
+    return { branchId: null, branchCode: null, branchName: 'Unassigned', branchValid: false, stockBySku: {} };
   }
 
   /**
@@ -322,7 +332,7 @@ export class KioskService {
   private static async enrichItemsWithVaultAndVariants(
     items: ProductCatalogItem[],
     branchRef?: string | null
-  ): Promise<{ branchId: string | null; branchCode: string | null; branchName: string }> {
+  ): Promise<KioskBranchContext> {
     const allLinkedCodes = Array.from(
       new Set(items.flatMap((it) => (it.linkedSkuCodes && it.linkedSkuCodes.length > 0 ? it.linkedSkuCodes : [it.sku])))
     );
@@ -375,7 +385,8 @@ export class KioskService {
     return {
       branchId: vaultStock.branchId,
       branchCode: vaultStock.branchCode,
-      branchName: vaultStock.branchName
+      branchName: vaultStock.branchName,
+      branchValid: vaultStock.branchValid
     };
   }
 
