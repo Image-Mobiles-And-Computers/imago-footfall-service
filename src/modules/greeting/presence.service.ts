@@ -1,3 +1,20 @@
+/**
+ * @module PresenceService
+ * @description Synthesizes real-time showroom floor staff presence by combining HR employee
+ * rosters, brand-specialist assignments, local floor status (`retail_staff_floor_status`),
+ * and active `ENGAGED` walk-in sessions.
+ *
+ * Key Exports:
+ * - `FloorStaffStatus` interface
+ * - `PresenceSummary` interface
+ * - `PresenceService` class (`getBranchFloorPresence`, `updateStaffStatus`)
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_brand_specialist_assignments`, `retail_staff_floor_status`, `retail_walkin_sessions`
+ *
+ * Service Dependencies:
+ * - `fetchHrEmployees`, `fetchHrBrands`, `fetchOrgUsers`, `fetchOrgBranches`, `findBranchInList`, `findUserInList`
+ */
 import { pool } from '../../config/db';
 import {
   fetchHrEmployees,
@@ -8,6 +25,7 @@ import {
   findUserInList
 } from '../../utils/serviceClients';
 
+/** Real-time floor presence record for a single showroom staff member. */
 export interface FloorStaffStatus {
   employee_id: string;
   employee_code: string;
@@ -27,6 +45,7 @@ export interface FloorStaffStatus {
   elapsed_minutes: number;
 }
 
+/** Aggregated branch-level floor presence summary with availability counts by role/zone. */
 export interface PresenceSummary {
   branch_id: string;
   branch_name?: string;
@@ -42,10 +61,14 @@ export interface PresenceSummary {
   staff: FloorStaffStatus[];
 }
 
+/** Service for querying and updating live showroom floor staff presence. */
 export class PresenceService {
   /**
    * Retrieves real-time floor staff presence for a branch (or all branches) by synthesizing
    * HR on-duty records with footfall floor status and active walk-in sessions.
+   *
+   * @param branchId - Optional branch UUID or `'ALL'` for network-wide presence
+   * @returns `PresenceSummary` with per-staff status sorted by branch, role rank, and name
    */
   public static async getBranchFloorPresence(branchId?: string | null): Promise<PresenceSummary> {
     const connection = await pool.getConnection();
@@ -68,6 +91,7 @@ export class PresenceService {
       const sfsMap = new Map<string, any>(sfsRows.map((sfs: any) => [sfs.employee_id, sfs]));
       const wsMap = new Map<string, any>(wsRows.map((ws: any) => [ws.id, ws]));
 
+      /** Active retail HR employee rows enriched with branch, brand, floor status, and active session elapsed time. */
       const hrRows = allEmployees
         .filter((e: any) => {
           if (e.division && e.division !== 'RETAIL') return false;
@@ -107,6 +131,12 @@ export class PresenceService {
         .sort((a: any, b: any) => {
           const bCmp = String(a.branch_name).localeCompare(String(b.branch_name));
           if (bCmp !== 0) return bCmp;
+          /**
+           * Assigns a display sort rank by staff role (1 = brand promoter, 2 = sales, 3 = technician, 4 = other).
+           *
+           * @param r - Enriched staff row
+           * @returns Numeric sort priority
+           */
           const rank = (r: any) =>
             r.employment_type === 'BRAND_PROMOTER' ? 1 :
             String(r.designation || '').includes('Sales') ? 2 :
@@ -116,6 +146,7 @@ export class PresenceService {
           return String(a.full_name || '').localeCompare(String(b.full_name || ''));
         });
 
+      /** Normalized `FloorStaffStatus` list with active walk-in sessions reflected as `ENGAGED`. */
       const staffList: FloorStaffStatus[] = hrRows.map((r: any) => {
         let status = r.current_status || 'AVAILABLE';
         // If an active session is linked and status is not ON_BREAK, mark as ENGAGED
@@ -144,9 +175,13 @@ export class PresenceService {
       });
 
       // 2. Compute aggregate metrics
+      /** Staff members currently marked as `AVAILABLE` on the floor. */
       const available = staffList.filter(s => s.current_status === 'AVAILABLE');
+      /** Staff members currently `ENGAGED` with a walk-in shopper. */
       const engaged = staffList.filter(s => s.current_status === 'ENGAGED');
+      /** Staff members currently `ON_BREAK`. */
       const onBreak = staffList.filter(s => s.current_status === 'ON_BREAK');
+      /** Staff members currently `LOGGED_OUT`. */
       const loggedOut = staffList.filter(s => s.current_status === 'LOGGED_OUT');
 
       const smartphonePromotersAvailable = available.filter(s => 
@@ -185,7 +220,13 @@ export class PresenceService {
   }
 
   /**
-   * Manually updates the floor presence status of a staff member
+   * Manually updates (upserts) the floor presence status of a staff member in `retail_staff_floor_status`.
+   *
+   * @param employeeId - HR employee UUID
+   * @param branchId - Showroom branch UUID
+   * @param status - Target floor status (`AVAILABLE`, `ENGAGED`, `ON_BREAK`, or `LOGGED_OUT`)
+   * @param walkinSessionId - Optional active walk-in session UUID when `ENGAGED`
+   * @param floorZone - Optional showroom zone label
    */
   public static async updateStaffStatus(
     employeeId: string,

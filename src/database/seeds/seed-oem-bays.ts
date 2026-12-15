@@ -1,6 +1,28 @@
+/**
+ * @module database/seeds/seed-oem-bays
+ * @description
+ * Idempotent schema-guard and seeder for OEM Showroom Compliance Bays
+ * (`retail_oem_showroom_bays`) in `imago_footfall_db`.
+ *
+ * Ensures the `retail_oem_showroom_bays` table exists and upserts canonical
+ * Apple, Samsung, OnePlus, and Xiaomi display bays across Indiranagar,
+ * Koramangala, and Jayanagar showrooms, linking each bay to `retail_brand_master`.
+ *
+ * Key exports:
+ * - `seedOemBays`: Creates table if needed and upserts `BAY_SEEDS` (also runnable as CLI).
+ *
+ * Database tables touched:
+ * - `imago_footfall_db.retail_oem_showroom_bays`
+ * - `imago_footfall_db.retail_brand_master` (read-only lookup)
+ *
+ * Service dependencies: None (uses local MySQL `pool`).
+ */
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 
+/**
+ * Seed definition for a showroom OEM compliance bay and its audit requirements.
+ */
 interface BaySeedDef {
   bay_code: string;
   branch_id: string;
@@ -17,6 +39,9 @@ interface BaySeedDef {
   min_passing_score: number;
 }
 
+/**
+ * Standard four-angle photo checklist required during showroom bay audits.
+ */
 const DEFAULT_ANGLES = JSON.stringify([
   'Front View',
   'Main OEM Bay',
@@ -24,6 +49,9 @@ const DEFAULT_ANGLES = JSON.stringify([
   'Cash Counter'
 ]);
 
+/**
+ * Canonical OEM bay definitions across flagship and metro showrooms.
+ */
 const BAY_SEEDS: BaySeedDef[] = [
   // Indiranagar Flagship (BR-SH-INDIRA)
   {
@@ -165,7 +193,14 @@ const BAY_SEEDS: BaySeedDef[] = [
   }
 ];
 
+/**
+ * Ensures `retail_oem_showroom_bays` exists and upserts all canonical OEM bay
+ * definitions, resolving `brand_id` against active rows in `retail_brand_master`.
+ *
+ * @returns Promise that resolves once all matching bays are seeded/updated.
+ */
 export async function seedOemBays(): Promise<void> {
+  // Ensure table exists before upserting (supports standalone execution prior to migrations)
   await pool.query(`
     CREATE TABLE IF NOT EXISTS \`retail_oem_showroom_bays\` (
       \`id\` VARCHAR(64) PRIMARY KEY,
@@ -206,6 +241,7 @@ export async function seedOemBays(): Promise<void> {
 
   let seeded = 0;
   for (const bay of BAY_SEEDS) {
+    // Match brand by exact name/code first, then fall back to substring match
     const match =
       brandLookup.get(bay.brand_name_match.toLowerCase()) ||
       Array.from(brandLookup.values()).find(b =>

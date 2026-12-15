@@ -1,3 +1,31 @@
+/**
+ * @module SalesCommandService
+ * @description Core Head Office (HO) Commercial Sales Command service. Manages showroom
+ * revenue/unit quotas, real-time multi-branch pacing & hourly velocity, OEM brand rebate
+ * contracts & promoter productivity, <60s SLA remote price-exception discount tickets,
+ * Flash Spiff booster campaigns & HR payroll synchronization, and unified Greeting/Kiosk
+ * fleet broadcast bundles.
+ *
+ * Key Exports:
+ * - DTO Interfaces: `BranchTargetDTO`, `BranchPacingDTO`, `RetailConversionItemDTO`,
+ *   `SpiffCampaignDTO`, `CreateSpiffCampaignDTO`, `UpdateSpiffCampaignDTO`,
+ *   `BroadcastBundleDTO`, `CreateBroadcastBundleDTO`, `UnifiedTerminalDTO`,
+ *   `UnifiedFleetOverviewDTO`, `SpiffLeaderboardEntryDTO`, `BranchSpiffLeaderboardEntryDTO`,
+ *   `CreateDiscountTicketDTO`, `DiscountTicketDTO`
+ * - `SalesCommandService` class & `salesCommandService` singleton
+ *
+ * DB Tables / Schemas Touched:
+ * - `ho_sales_targets`, `ho_brand_oem_contracts`, `ho_price_exception_requests`,
+ *   `ho_sales_incentive_campaigns`, `ho_sales_spiff_accruals`, `ho_fleet_broadcast_bundles`,
+ *   `retail_conversions`, `retail_walkin_sessions`, `retail_session_timeline`,
+ *   `retail_brand_master`, `retail_brand_specialist_assignments`,
+ *   `retail_greeting_ho_campaigns`, `retail_greeting_terminals`,
+ *   `retail_kiosk_ho_campaigns`, `retail_kiosk_terminals`
+ *
+ * Service Dependencies:
+ * - `@image-mobiles-and-computers/event-bus` (`emitFinanceEvent`)
+ * - `serviceClients` (`fetchOrgBranches`, `fetchOrgUsers`, `fetchInventorySkus`, `fetchInventorySerializedItems`, `fetchHrEmployees`, `fetchHrBrands`, `fetchHrShifts`, `fetchPosTransactions`, `emitDomainEvent`)
+ */
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { emitFinanceEvent } from '@image-mobiles-and-computers/event-bus';
@@ -15,6 +43,7 @@ import {
   emitDomainEvent
 } from '../../utils/serviceClients';
 
+/** Monthly revenue, unit, margin, and care-attach quota for a showroom branch. */
 export interface BranchTargetDTO {
   id?: string;
   fiscal_month: string;
@@ -31,6 +60,7 @@ export interface BranchTargetDTO {
   care_attach_percent: number;
 }
 
+/** Branch-level monthly revenue/unit pacing DTO for HO Sales Command. */
 export interface BranchPacingDTO {
   branch_id: string;
   branch_name: string;
@@ -52,6 +82,7 @@ export interface BranchPacingDTO {
   last_conversion_at?: string | null;
 }
 
+/** Recent retail conversion invoice item DTO for live sales feeds. */
 export interface RetailConversionItemDTO {
   id: string;
   branch_id: string;
@@ -64,6 +95,7 @@ export interface RetailConversionItemDTO {
   converted_at: string;
 }
 
+/** Sales incentive (Spiff) campaign DTO with budget utilization and qualification rules. */
 export interface SpiffCampaignDTO {
   id: string;
   campaign_title: string;
@@ -90,6 +122,7 @@ export interface SpiffCampaignDTO {
   created_at?: string;
 }
 
+/** Payload DTO for creating a new Spiff incentive campaign. */
 export interface CreateSpiffCampaignDTO {
   campaign_title: string;
   start_date: string;
@@ -108,6 +141,7 @@ export interface CreateSpiffCampaignDTO {
   created_by_ho_user_id?: string;
 }
 
+/** Payload DTO for updating an existing Spiff incentive campaign. */
 export interface UpdateSpiffCampaignDTO {
   campaign_title?: string;
   start_date?: string;
@@ -126,6 +160,7 @@ export interface UpdateSpiffCampaignDTO {
   retrospective_unlock?: boolean;
 }
 
+/** Unified Greeting + Kiosk fleet broadcast bundle DTO. */
 export interface BroadcastBundleDTO {
   id: string;
   bundle_name: string;
@@ -151,6 +186,7 @@ export interface BroadcastBundleDTO {
   total_targeted_terminals?: number;
 }
 
+/** Payload DTO for creating and dispatching a unified fleet broadcast bundle. */
 export interface CreateBroadcastBundleDTO {
   bundle_name: string;
   target_brand_name?: string;
@@ -166,6 +202,7 @@ export interface CreateBroadcastBundleDTO {
   dispatched_by_ho_user_id?: string;
 }
 
+/** Unified hardware terminal DTO covering both Greeting iPads and 4K Kiosks. */
 export interface UnifiedTerminalDTO {
   id: string;
   type: 'GREETING_IPAD' | 'KIOSK_4K';
@@ -193,6 +230,7 @@ export interface UnifiedTerminalDTO {
   featured_skus?: string[];
 }
 
+/** Unified fleet health overview DTO aggregating Greeting iPads, 4K Kiosks, and active bundles. */
 export interface UnifiedFleetOverviewDTO {
   summary: {
     total_terminals: number;
@@ -208,6 +246,7 @@ export interface UnifiedFleetOverviewDTO {
   active_bundles: BroadcastBundleDTO[];
 }
 
+/** Individual sales associate/promoter Spiff leaderboard entry DTO. */
 export interface SpiffLeaderboardEntryDTO {
   rank: number;
   employee_id: string;
@@ -228,6 +267,7 @@ export interface SpiffLeaderboardEntryDTO {
   gap_to_qualify?: number;
 }
 
+/** Branch-level team Spiff leaderboard entry DTO. */
 export interface BranchSpiffLeaderboardEntryDTO {
   rank: number;
   branch_id: string;
@@ -244,6 +284,7 @@ export interface BranchSpiffLeaderboardEntryDTO {
   gap_to_qualify?: number;
 }
 
+/** Payload DTO for creating a branch discount authorization ticket. */
 export interface CreateDiscountTicketDTO {
   walkin_session_id?: string;
   branch_id: string;
@@ -261,6 +302,7 @@ export interface CreateDiscountTicketDTO {
   discount_reason: string;
 }
 
+/** Discount authorization ticket DTO with FIFO cost, MOP, and approval status. */
 export interface DiscountTicketDTO {
   id: string;
   ticket_number: string;
@@ -293,6 +335,7 @@ export interface DiscountTicketDTO {
   gross_margin_after_concession_pct: number;
 }
 
+/** Service encapsulating Head Office Commercial Sales Command operations. */
 export class SalesCommandService {
   /**
    * Smart Branch Scope Resolver:
@@ -370,12 +413,19 @@ export class SalesCommandService {
     }
 
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    /**
+     * Formats a `YYYY-MM` fiscal month key into a human-readable `Mon YYYY` label.
+     *
+     * @param ym - Fiscal month string (`YYYY-MM`)
+     * @returns Formatted month label (e.g. `'Nov 2026'`)
+     */
     const formatMonthLabel = (ym: string) => {
       const [yStr, mStr] = ym.split('-');
       const mIdx = Math.max(0, Math.min(11, parseInt(mStr, 10) - 1));
       return `${monthNames[mIdx]} ${yStr}`;
     };
 
+    /** Fiscal month summary entries sorted from newest to oldest. */
     const months = Array.from(monthMap.entries())
       .map(([fm, stats]) => ({
         fiscal_month: fm,
@@ -386,13 +436,19 @@ export class SalesCommandService {
       }))
       .sort((a, b) => b.fiscal_month.localeCompare(a.fiscal_month));
 
+    /** Total bill count across all tracked fiscal months. */
     const totalBillsAll = months.reduce((s, m) => s + m.bills_count, 0);
+    /** Total revenue across all tracked fiscal months. */
     const totalRevenueAll = months.reduce((s, m) => s + m.revenue, 0);
 
     // Pick current month if it has live sales; otherwise pick the most recent month with active bills/targets
+    /** Month summary entry corresponding to the current calendar month. */
     const currentEntry = months.find(m => m.fiscal_month === currentMonth);
+    /** Most recent month that has both recorded bills and configured branch targets. */
     const latestWithSalesAndTargets = months.find(m => m.bills_count > 0 && m.has_targets);
+    /** Most recent month that has at least one recorded bill. */
     const latestWithSales = months.find(m => m.bills_count > 0);
+    /** Most recent month that has configured branch targets. */
     const latestWithTargets = months.find(m => m.has_targets);
 
     const recommendedMonth =
@@ -673,6 +729,7 @@ export class SalesCommandService {
       fetchOrgBranches()
     ]);
 
+    /** Recent retail conversion items enriched with resolved showroom branch names and codes. */
     const recentConversions: RetailConversionItemDTO[] = (recentConvRows || []).map((r: any) => {
       const br = findBranchInList(orgBranches, r.branch_id);
       return {
@@ -691,6 +748,7 @@ export class SalesCommandService {
     let totalNetworkSales = 0;
     let totalNetworkTarget = 0;
 
+    /** Per-branch revenue and unit pacing DTOs computed from live POS conversions and targets. */
     const branches: BranchPacingDTO[] = targets.map((t) => {
       // Authentic POS numbers only
       const floorConv = retailConvMap[t.branch_id] || { count: 0, rev: 0, lastAt: null };
@@ -903,6 +961,7 @@ export class SalesCommandService {
     let peakHour = '—';
     let peakHourLakhs = 0;
 
+    /** Cumulative hourly revenue and diurnal target curve points in lakhs. */
     const hourlyPoints = hourlyBuckets.map((h, idx) => {
       const hrLakhs = Number(((hourRevMap[h] || 0) / 100000).toFixed(2));
       if (hrLakhs > peakHourLakhs) {
@@ -920,6 +979,7 @@ export class SalesCommandService {
       };
     });
 
+    /** Most recent hourly bucket with a non-null actual revenue value. */
     const latestActualPoint = [...hourlyPoints].reverse().find(p => p.actual !== null);
     const hourlyPacingPct = latestActualPoint && latestActualPoint.target > 0
       ? Number((((latestActualPoint.actual || 0) / latestActualPoint.target) * 100).toFixed(1))
@@ -968,6 +1028,16 @@ export class SalesCommandService {
 
   /**
    * Atomically increment MTD sales pacing when a retail walk-in is converted on the showroom floor
+   */
+  /**
+   * Records a retail POS sale conversion against branch pacing metrics and triggers
+   * Spiff booster accrual matching within the active database transaction.
+   *
+   * @param branchId - Canonical branch UUID
+   * @param invoiceAmount - Gross invoice amount in INR
+   * @param unitsCount - Number of units sold (default 1)
+   * @param externalConnection - Optional existing MySQL connection/transaction
+   * @param saleMeta - Optional salesperson, invoice number, and brand metadata for Spiff accrual
    */
   async recordRetailSaleConversion(
     branchId: string,
@@ -1076,6 +1146,10 @@ export class SalesCommandService {
   /**
    * Parse fiscal quarter string (e.g. '2026-Q4') into exact start/end bounds and real elapsed %
    */
+  /**
+   * Parses a fiscal quarter string (e.g. `'2026-Q4'`) into inclusive ISO date bounds
+   * (`startDate`, `endDate`) and elapsed quarter percentage.
+   */
   private parseFiscalQuarterBounds(fiscalQuarter: string): {
     startDate: string;
     endDate: string;
@@ -1094,6 +1168,12 @@ export class SalesCommandService {
     let elapsedPct = ((nowMs - start.getTime()) / totalMs) * 100;
     elapsedPct = Math.max(1.0, Math.min(100.0, Number(elapsedPct.toFixed(1))));
 
+    /**
+     * Formats a `Date` into a MySQL-compatible `YYYY-MM-DD HH:MM:SS` UTC timestamp string.
+     *
+     * @param d - Date instance to format
+     * @returns Formatted timestamp string
+     */
     const fmt = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
     return {
       startDate: fmt(start),
@@ -1104,6 +1184,10 @@ export class SalesCommandService {
 
   /**
    * Match a PO SKU/vendor brand name to canonical retail_brand_master brand_id
+   */
+  /**
+   * Resolves a canonical `retail_brand_master` UUID from an explicit `brandId`, brand text,
+   * or vendor name using exact and substring matching.
    */
   private resolveBrandIdFromText(
     brandId: string | null | undefined,
@@ -1128,6 +1212,10 @@ export class SalesCommandService {
    */
   /**
    * Verified POS Sales Line-Item Drill-Down for OEM Brand Contracts & Promoters
+   */
+  /**
+   * Queries POS invoices and serialized items contributing to an OEM brand's quarterly volume,
+   * supporting drill-down filters by brand, quarter/year/month, employee, and branch.
    */
   async getOemSalesDetails(params: {
     brandId?: string;
@@ -1268,6 +1356,12 @@ export class SalesCommandService {
     }
     rawRows.sort((a, b) => new Date(b.invoiced_at).getTime() - new Date(a.invoiced_at).getTime());
 
+    /**
+     * Checks whether a POS sale row matches the requested OEM brand filter.
+     *
+     * @param r - Raw POS line-item row
+     * @returns `true` if the row matches the brand filter or no brand filter is set
+     */
     const matchesBrand = (r: any) => {
       if (!params.brandId && !brandToken) return true;
       if (params.brandId && r.conversion_brand_id && r.conversion_brand_id === params.brandId) return true;
@@ -1279,6 +1373,12 @@ export class SalesCommandService {
       return false;
     };
 
+    /**
+     * Checks whether a POS sale row was attributed to the target sales representative.
+     *
+     * @param r - Raw POS line-item row
+     * @returns `true` if the row matches the target employee or no rep filter is set
+     */
     const matchesRep = (r: any) => {
       if (!targetEmp) return true;
       const rep = String(r.rep_id || '').trim();
@@ -1294,6 +1394,7 @@ export class SalesCommandService {
     };
 
     const seenItemIds = new Set<string>();
+    /** Deduplicated POS line-item rows filtered by brand, representative, and branch. */
     const filtered = (rawRows || []).filter((r: any) => {
       if (r.item_id && seenItemIds.has(r.item_id)) return false;
       if (!matchesBrand(r)) return false;
@@ -1335,6 +1436,12 @@ export class SalesCommandService {
     };
   }
 
+  /**
+   * Computes the OEM Brand Contracts & Rebates dashboard for a fiscal quarter, evaluating
+   * slab qualification, accrued rebate amounts, care-attach attainment, and projected payouts.
+   *
+   * @param fiscalQuarter - Fiscal quarter key (e.g. `'2026-Q4'`)
+   */
   async getOemRebatesDashboard(fiscalQuarter: string = '2026-Q4'): Promise<any> {
     const { startDate, endDate, elapsedQuarterPct } = this.parseFiscalQuarterBounds(fiscalQuarter);
 
@@ -1359,6 +1466,12 @@ export class SalesCommandService {
       grnCapitalizedValue: number;
     }> = {};
 
+    /**
+     * Initializes and returns the PO statistics accumulator bucket for a brand ID.
+     *
+     * @param bId - Canonical `retail_brand_master` UUID
+     * @returns Mutable PO stats bucket for the brand
+     */
     const ensurePoBucket = (bId: string) => {
       if (!poStatsByBrandId[bId]) {
         poStatsByBrandId[bId] = {
@@ -1483,6 +1596,7 @@ export class SalesCommandService {
       };
     }
 
+    /** OEM contract records enriched with live PO sell-in volume, rebate qualification, and care-attach metrics. */
     const enrichedContracts = contracts.map((c: any) => {
       const liveStats = (c.brand_id && statsByBrandId[c.brand_id]) || { count: 0, amount: 0, warrantyCount: 0 };
       const poStats = (c.brand_id && poStatsByBrandId[c.brand_id]) || {
@@ -1559,10 +1673,15 @@ export class SalesCommandService {
     } catch (_) {}
 
     // Network Summary
+    /** Sum of target purchase volumes across all active OEM contracts. */
     const totalTarget = enrichedContracts.reduce((sum: number, c: any) => sum + c.target_purchase_volume, 0);
+    /** Sum of actual PO purchase volumes to date across all active OEM contracts. */
     const totalActual = enrichedContracts.reduce((sum: number, c: any) => sum + c.actual_purchases_todate, 0);
+    /** Total projected rebate amount across all active OEM contracts. */
     const totalProjectedRebate = enrichedContracts.reduce((sum: number, c: any) => sum + c.expected_rebate_amount, 0);
+    /** Total rebate amount for contracts that currently meet their minimum achievement threshold. */
     const totalQualifiedRebate = enrichedContracts.reduce((sum: number, c: any) => sum + (c.is_rebate_qualified ? c.expected_rebate_amount : 0), 0);
+    /** Total marketing development funds (MDF) earned from care-attach conversions. */
     const totalMdfEarned = enrichedContracts.reduce((sum: number, c: any) => sum + c.mdf_earned, 0);
     const overallAchievement = totalTarget > 0 ? Number(((totalActual / totalTarget) * 100).toFixed(1)) : 0;
 
@@ -1594,6 +1713,10 @@ export class SalesCommandService {
    *   3. Org branches (SHOWROOM retail facilities only)
    *   4. STRICT JOIN ho_brand_oem_contracts (active OEM Manufacturer Agreement required —
    *      uncontracted brands such as Sony can never appear in Subsidy Protection tabs)
+   */
+  /**
+   * Computes OEM brand promoter productivity (units sold, revenue, average ticket, and
+   * qualification pacing) scoped to an optional branch and fiscal quarter.
    */
   async getPromoterProductivity(branchId?: string, fiscalQuarter?: string): Promise<any> {
     const scopedBranchId = await this.resolveShowroomBranchFilter(branchId);
@@ -1669,12 +1792,15 @@ export class SalesCommandService {
       const s = he.shift_id ? shiftById.get(String(he.shift_id)) : null;
       const brandLabel = rbm?.name || bp.brand_name || '';
 
+      /** Conversion records attributed to this brand promoter for their assigned OEM brand. */
       const matchingConvs = (conversionRows || []).filter((rc: any) =>
         rc.sales_employee_id === empId &&
         (rc.brand_id === bp.retail_brand_id || String(rc.brand_name || '').toLowerCase().includes(String(brandLabel).toLowerCase()))
       );
       const unitsSoldMtd = matchingConvs.length;
+      /** Total invoice revenue generated month-to-date by this promoter for their brand. */
       const revenueMtd = matchingConvs.reduce((acc: number, rc: any) => acc + Number(rc.invoice_amount || 0), 0);
+      /** Total care/warranty attach units sold month-to-date by this promoter. */
       const careUnitsMtd = matchingConvs.reduce((acc: number, rc: any) => acc + Number(rc.has_warranty_attach || 0), 0);
 
       const shiftTimings = s?.start_time && s?.end_time
@@ -1713,6 +1839,7 @@ export class SalesCommandService {
 
     rows.sort((a: any, b: any) => (b.units_sold_mtd - a.units_sold_mtd) || String(a.employee_name).localeCompare(String(b.employee_name)));
 
+    /** Brand promoter productivity records enriched with subsidy protection and duty status. */
     const promoters = rows.map((r: any) => {
       const units = Number(r.units_sold_mtd) || 0;
       const target = Number(r.promoter_min_units_threshold) || Number(r.monthly_target_units) || 25;
@@ -1767,7 +1894,9 @@ export class SalesCommandService {
 
     const safeCount = promoters.filter((p: any) => p.is_subsidy_protected).length;
     const atRiskCount = promoters.filter((p: any) => !p.is_subsidy_protected).length;
+    /** Total monthly OEM subsidy value across all tracked brand promoters. */
     const totalSubsidiesAtStake = promoters.reduce((acc: number, p: any) => acc + p.subsidy_amount, 0);
+    /** Total subsidy value protected by promoters currently meeting their unit threshold. */
     const protectedSubsidies = promoters.filter((p: any) => p.is_subsidy_protected).reduce((acc: number, p: any) => acc + p.subsidy_amount, 0);
     const avgThreshold = promoters.length > 0
       ? Math.round(promoters.reduce((acc: number, p: any) => acc + p.monthly_target_units, 0) / promoters.length)
@@ -1796,6 +1925,9 @@ export class SalesCommandService {
 
   /**
    * Fetch all registered OEM brand specialist assignments
+   */
+  /**
+   * Lists active brand specialist and OEM promoter assignments, optionally filtered by `branch_id` or `brand_id`.
    */
   async getBrandSpecialists(filter?: { branch_id?: string; brand_id?: string }): Promise<any[]> {
     let query = `
@@ -1842,6 +1974,9 @@ export class SalesCommandService {
 
   /**
    * Update or create employee brand partner assignment
+   */
+  /**
+   * Updates or creates a brand specialist assignment for an employee in `retail_brand_specialist_assignments`.
    */
   async updateBrandSpecialistAssignment(employeeId: string, payload: {
     brand_id?: string;
@@ -1941,6 +2076,10 @@ export class SalesCommandService {
   /**
    * Create or renew an OEM Brand contract
    */
+  /**
+   * Creates a new OEM brand rebate contract in `ho_brand_oem_contracts`.
+   * @throws {Error} When `brand_id` is missing
+   */
   async createOemContract(data: any): Promise<any> {
     if (!data.brand_id) {
       throw new Error('brand_id is required (must reference retail_brand_master)');
@@ -2012,6 +2151,9 @@ export class SalesCommandService {
 
   /**
    * Update an existing OEM Brand contract (partial update; only whitelisted fields)
+   */
+  /**
+   * Updates an existing OEM brand rebate contract by ID. Returns `null` if not found.
    */
   async updateOemContract(id: string, data: any): Promise<any | null> {
     const [existing]: any = await pool.query(
@@ -2095,6 +2237,10 @@ export class SalesCommandService {
   /**
    * Fetch live active walk-in sessions across showrooms for direct concession binding
    */
+  /**
+   * Lists active showroom walk-in sessions (`ENTERED`, `ENGAGED`, `PENDING_SALES_COMMAND`,
+   * `CHECKOUT_INITIATED`) for live price-exception ticket linkage.
+   */
   async getActiveWalkinSessions(branchId?: string): Promise<any[]> {
     let query = `
       SELECT 
@@ -2136,6 +2282,10 @@ export class SalesCommandService {
 
   /**
    * Create a new remote price exception ticket from Walk-In Floor OR POS Cashier Terminal (<60s SLA)
+   */
+  /**
+   * Creates a <60s SLA remote price-exception discount ticket in `ho_price_exception_requests`
+   * and transitions any linked walk-in session to `PENDING_SALES_COMMAND`.
    */
   async createDiscountTicket(data: CreateDiscountTicketDTO): Promise<DiscountTicketDTO> {
     const id = uuidv4();
@@ -2277,6 +2427,10 @@ export class SalesCommandService {
   /**
    * Fetch ticket by ID with margin analytics & SLA remaining
    */
+  /**
+   * Fetches a single discount ticket by UUID.
+   * @throws {Error} When ticket is not found
+   */
   async getTicketById(id: string): Promise<DiscountTicketDTO> {
     const [rows]: any = await pool.query(
       `SELECT * FROM ho_price_exception_requests WHERE id = ?`,
@@ -2291,6 +2445,9 @@ export class SalesCommandService {
   /**
    * Fetch latest ticket for a walk-in session ID
    */
+  /**
+   * Fetches the most recent discount ticket linked to a walk-in session ID, or `null`.
+   */
   async getTicketBySessionId(sessionId: string): Promise<DiscountTicketDTO | null> {
     const [rows]: any = await pool.query(
       `SELECT * FROM ho_price_exception_requests 
@@ -2304,6 +2461,9 @@ export class SalesCommandService {
 
   /**
    * Verify and fetch a HO Discount Authorization Code (APP-xxxx-HO / CTR-xxxx-HO) for POS billing
+   */
+  /**
+   * Looks up a discount ticket by its uppercase `authorization_code` for POS validation.
    */
   async getTicketByAuthCode(authCode: string): Promise<DiscountTicketDTO | null> {
     const cleanCode = String(authCode || '').trim().toUpperCase();
@@ -2320,6 +2480,10 @@ export class SalesCommandService {
 
   /**
    * Fetch all active pending tickets (<60s SLA)
+   */
+  /**
+   * Auto-escalates expired `PENDING` tickets (`EXPIRED_ESCALATED`) and returns all active
+   * pending/escalated price-exception tickets.
    */
   async getPendingDiscountTickets(): Promise<DiscountTicketDTO[]> {
     // Auto-escalate tickets where expires_at has passed and status is still PENDING
@@ -2342,6 +2506,9 @@ export class SalesCommandService {
   /**
    * Fetch recently resolved discount tickets (decided by HO Commercial VP)
    */
+  /**
+   * Returns recently resolved (`APPROVED`, `COUNTER_OFFERED`, `REJECTED`) discount tickets.
+   */
   async getResolvedDiscountTickets(limit: number = 50): Promise<DiscountTicketDTO[]> {
     const [rows]: any = await pool.query(
       `SELECT * FROM ho_price_exception_requests 
@@ -2356,6 +2523,10 @@ export class SalesCommandService {
 
   /**
    * Make a decision on a price exception ticket (Approve, Counter-Offer, Reject)
+   */
+  /**
+   * Records an HO decision (`APPROVE`, `COUNTER_OFFER`, `REJECT`, or `CANCEL`) on a price-exception
+   * ticket, generating an `AUTH-XXXX` code on approval/counter-offer and updating any linked walk-in session.
    */
   async decideDiscountTicket(
     ticketId: string,
@@ -2442,6 +2613,10 @@ export class SalesCommandService {
   /**
    * Cancel an active or pending price exception ticket and roll back session status to ENGAGED
    */
+  /**
+   * Cancels a discount ticket (lookup by ID, `ticket_number`, or `walkin_session_id`) and
+   * returns the linked walk-in session to `ENGAGED`.
+   */
   async cancelDiscountTicket(
     ticketIdOrNumberOrSession: string,
     reason?: string,
@@ -2484,6 +2659,10 @@ export class SalesCommandService {
     return this.getTicketById(currentTicket.id);
   }
 
+  /**
+   * Formats a raw `ho_price_exception_requests` row into a `DiscountTicketDTO`, computing
+   * `sla_remaining_seconds` and gross margin percentages before/after concession.
+   */
   private formatTicketDTO(r: any): DiscountTicketDTO {
     const mrp = Number(r.mrp) || 0;
     const landedCost = Number(r.landed_cost_fifo) || Math.round(mrp * 0.82);
@@ -2538,6 +2717,9 @@ export class SalesCommandService {
 
   /**
    * Ensures default active spiff campaigns and populates initial ledger from existing retail_conversions
+   */
+  /**
+   * Seeds initial Flash Spiff Booster campaigns if `ho_sales_incentive_campaigns` is empty.
    */
   async ensureSpiffSeedData(connection?: any): Promise<void> {
     const db = connection || pool;
@@ -2641,6 +2823,10 @@ export class SalesCommandService {
   /**
    * List active, scheduled, and completed booster contests
    */
+  /**
+   * Lists all Flash Spiff Booster campaigns with derived status (`ACTIVE`, `SCHEDULED`,
+   * `COMPLETED`, `EXHAUSTED`) and remaining budget metrics.
+   */
   async getSpiffCampaigns(): Promise<SpiffCampaignDTO[]> {
     await this.ensureSpiffSeedData();
 
@@ -2711,6 +2897,10 @@ export class SalesCommandService {
   /**
    * Create a new flash booster spiff contest
    */
+  /**
+   * Creates a new Flash Spiff Booster campaign in `ho_sales_incentive_campaigns`.
+   * @throws {Error} When `campaign_title` is empty
+   */
   async createSpiffCampaign(data: CreateSpiffCampaignDTO): Promise<SpiffCampaignDTO> {
     if (!data.campaign_title || !data.campaign_title.trim()) {
       throw new Error('campaign_title is required');
@@ -2774,6 +2964,10 @@ export class SalesCommandService {
   /**
    * Update an existing flash booster spiff campaign
    */
+  /**
+   * Updates an existing Flash Spiff Booster campaign by ID.
+   * @throws {Error} When campaign is not found
+   */
   async updateSpiffCampaign(id: string, data: UpdateSpiffCampaignDTO): Promise<SpiffCampaignDTO> {
     const [existing]: any = await pool.query('SELECT * FROM ho_sales_incentive_campaigns WHERE id = ?', [id]);
     if (!existing || existing.length === 0) {
@@ -2819,6 +3013,7 @@ export class SalesCommandService {
     `, [title, startDate, endDate, brandName, spiffPerUnit, maxBudget, isActive, boosterType, branchIds, branchNames, teamPool, qualMetric, minTarget, maxTarget, retroUnlock, id]);
 
     const campaigns = await this.getSpiffCampaigns();
+    /** Reloaded Spiff campaign DTO after persisting the update. */
     const updated = campaigns.find(c => c.id === id);
     if (!updated) {
       throw new Error(`Failed to reload updated campaign ${id}`);
@@ -2828,6 +3023,10 @@ export class SalesCommandService {
 
   /**
    * Real-time rankings of top associates and brand promoters calculated dynamically
+   */
+  /**
+   * Computes the individual specialist Spiff leaderboard for a campaign (or all campaigns),
+   * including qualification status (`LOCKED`, `QUALIFIED`, `CAPPED`) and gap to qualify.
    */
   async getSpiffLeaderboard(campaignId?: string): Promise<SpiffLeaderboardEntryDTO[]> {
     await this.ensureSpiffSeedData();
@@ -2916,6 +3115,9 @@ export class SalesCommandService {
   /**
    * Compute Top Velocity OEM Brand dynamically from live spiff payout ledger & specialist assignments
    */
+  /**
+   * Returns the top-performing brand by accrued Spiff units and payout velocity.
+   */
   async getTopSpiffVelocityBrand(campaignId?: string): Promise<{
     brand_name: string;
     units_sold: number;
@@ -2948,6 +3150,9 @@ export class SalesCommandService {
 
   /**
    * Real-time rankings of top branches ("Which branch is winning?")
+   */
+  /**
+   * Computes the branch-level team Spiff leaderboard with qualification pacing and top contributor.
    */
   async getBranchSpiffLeaderboard(campaignId?: string): Promise<BranchSpiffLeaderboardEntryDTO[]> {
     await this.ensureSpiffSeedData();
@@ -2991,6 +3196,7 @@ export class SalesCommandService {
       fetchOrgBranches()
     ]);
 
+    /** Branch Spiff leaderboard rows enriched with branch code and city region. */
     const rows = rawRows.map((r: any) => {
       const br = findBranchInList(orgBranches, r.branch_id);
       return {
@@ -3036,6 +3242,10 @@ export class SalesCommandService {
 
   /**
    * Match POS converted sale against active spiff campaigns and accrue into ho_incentive_payout_ledger
+   */
+  /**
+   * Evaluates active Flash Spiff Booster campaigns on a completed POS sale and accrues
+   * verified `ho_sales_spiff_accruals` while respecting per-campaign budget caps.
    */
   async matchAndAccrueSpiffs(
     data: {
@@ -3158,6 +3368,10 @@ export class SalesCommandService {
   /**
    * Automated export of verified spiffs to HR Payroll
    */
+  /**
+   * Marks unprocessed `ho_sales_spiff_accruals` for a fiscal month as synced to HR Payroll
+   * and emits a finance/payroll integration event.
+   */
   async syncSpiffsToPayroll(fiscalMonth: string = '2026-10'): Promise<{
     batch_id: string;
     fiscal_month: string;
@@ -3240,14 +3454,24 @@ export class SalesCommandService {
   /**
    * Fetch active enterprise branches directly from org service
    */
+  /**
+   * Lists active retail showroom and service center branches sorted by type and name.
+   */
   async getBranches(): Promise<any[]> {
     const orgBranches = await fetchOrgBranches();
+    /**
+     * Assigns sort priority by branch code prefix (1 = Showroom, 2 = Service Center, 3 = HQ, 4 = Other).
+     *
+     * @param code - Branch code string
+     * @returns Numeric sort priority
+     */
     const rank = (code: string) => {
       if (code.startsWith('BR-SH')) return 1;
       if (code.startsWith('BR-SC')) return 2;
       if (code.startsWith('BR-HQ')) return 3;
       return 4;
     };
+    /** Active organization branches sorted by branch type priority and name. */
     const rows = orgBranches
       .filter((b: any) => b.is_active === 1 || b.is_active === true)
       .sort((a: any, b: any) =>
@@ -3272,6 +3496,9 @@ export class SalesCommandService {
 
   /**
    * Seeds authentic fleet broadcast bundles and refreshes terminal heartbeats
+   */
+  /**
+   * Seeds initial unified fleet broadcast bundles if `ho_fleet_broadcast_bundles` is empty.
    */
   async ensureFleetSeedData(connection?: any): Promise<void> {
     const db = connection || pool;
@@ -3361,6 +3588,9 @@ export class SalesCommandService {
   /**
    * Retrieves all fleet broadcast bundles with linked spiff campaigns and target branches
    */
+  /**
+   * Lists all unified Greeting + Kiosk broadcast bundles with terminal acknowledgment counts.
+   */
   async getBroadcastBundles(): Promise<BroadcastBundleDTO[]> {
     await this.ensureFleetSeedData();
 
@@ -3418,6 +3648,7 @@ export class SalesCommandService {
         featuredSkus = [];
       }
 
+      /** Resolved human-readable branch names for the bundle's target branch IDs. */
       const branchNames = branchIds.map(id => branchNameMap.get(id) || id);
 
       return {
@@ -3449,6 +3680,10 @@ export class SalesCommandService {
 
   /**
    * Creates and dispatches a unified broadcast bundle to greeting tablets and 4K showroom kiosks
+   */
+  /**
+   * Creates a unified Greeting + Kiosk broadcast bundle, provisions linked Greeting and Kiosk
+   * HO campaigns, and pins them to targeted showroom terminals.
    */
   async createBroadcastBundle(data: CreateBroadcastBundleDTO): Promise<BroadcastBundleDTO> {
     await this.ensureFleetSeedData();
@@ -3514,6 +3749,7 @@ export class SalesCommandService {
       targetKioskIds = k.map((x: any) => x.id);
     } else if (scopeType === 'KARNATAKA_STORES') {
       const orgBranches = await fetchOrgBranches();
+      /** Branch IDs located in Bangalore/Karnataka for `KARNATAKA_STORES` broadcast targeting. */
       const kaBranchIds = orgBranches
         .filter((b: any) => b.city === 'Bangalore' || String(b.address || '').includes('Karnataka'))
         .map((b: any) => b.id);
@@ -3590,6 +3826,7 @@ export class SalesCommandService {
     ]);
 
     const bundles = await this.getBroadcastBundles();
+    /** Newly created broadcast bundle DTO retrieved from the fleet catalog. */
     const created = bundles.find(b => b.id === bundleId);
     return created || {
       id: bundleId,
@@ -3614,6 +3851,10 @@ export class SalesCommandService {
 
   /**
    * Retrieves aggregated side-by-side terminal status for Greeting iPads and 4K Showroom Kiosks
+   */
+  /**
+   * Returns a unified fleet health overview combining Greeting iPads, 4K Showroom Kiosks,
+   * and active broadcast bundles.
    */
   async getUnifiedFleetOverview(): Promise<UnifiedFleetOverviewDTO> {
     await this.ensureFleetSeedData();
@@ -3658,6 +3899,7 @@ export class SalesCommandService {
       WHERE t.is_active = 1
       ORDER BY t.terminal_code ASC
     `);
+    /** Active greeting tablet rows enriched with branch metadata and sorted by branch and terminal code. */
     const greetingRows = rawGreetingRows
       .map((t: any) => {
         const br = findBranchInList(orgBranches, t.branch_id);
@@ -3711,6 +3953,7 @@ export class SalesCommandService {
       WHERE k.is_active = 1
       ORDER BY k.kiosk_code ASC
     `);
+    /** Active 4K showroom kiosk rows enriched with branch metadata and sorted by branch and terminal code. */
     const kioskRows = rawKioskRows
       .map((k: any) => {
         const br = findBranchInList(orgBranches, k.branch_id);
@@ -3728,6 +3971,7 @@ export class SalesCommandService {
 
     const activeBundles = await this.getBroadcastBundles();
 
+    /** Normalized `UnifiedTerminalDTO` entries for all active greeting tablets. */
     const formattedGreetings: UnifiedTerminalDTO[] = greetingRows.map((t: any) => ({
       id: t.id,
       type: 'GREETING_IPAD',
@@ -3753,6 +3997,7 @@ export class SalesCommandService {
       active_brand_name: t.active_brand_name
     }));
 
+    /** Normalized `UnifiedTerminalDTO` entries for all active 4K showroom kiosks. */
     const formattedKiosks: UnifiedTerminalDTO[] = kioskRows.map((k: any) => {
       let skus: string[] = [];
       try {
@@ -3814,6 +4059,9 @@ export class SalesCommandService {
 
   /**
    * Remote ping / heartbeat update for a terminal
+   */
+  /**
+   * Refreshes the `last_heartbeat_at` timestamp for either a `GREETING` or `KIOSK` terminal.
    */
   async pingTerminal(terminalId: string, type: 'GREETING' | 'KIOSK'): Promise<any> {
     if (type === 'GREETING') {

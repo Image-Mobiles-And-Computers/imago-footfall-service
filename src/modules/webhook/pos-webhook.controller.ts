@@ -1,3 +1,22 @@
+/**
+ * @module PosWebhookController
+ * @description Handles POS transaction webhook ingestion, reconciling completed POS invoices
+ * against active showroom walk-in sessions (or creating direct-checkout sessions), recording
+ * conversion telemetry, updating Head Office sales pacing/spiff accruals, and stamping
+ * approved HO price-exception tickets.
+ *
+ * Key Exports:
+ * - `handlePosWebhook`: Reconciles a POS invoice callback into `retail_conversions` and `retail_walkin_sessions`
+ * - `simulatePosSale`: Retired simulation endpoint returning HTTP 410 Gone
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_conversions`, `retail_walkin_sessions`, `retail_session_timeline`,
+ *   `retail_brand_master`, `ho_price_exception_requests`
+ *
+ * Service Dependencies:
+ * - `salesCommandService` for real-time HO sales pacing and spiff contest accrual
+ * - `fetchOrgBranches`, `findBranchInList`, `fetchInventorySkus` from `serviceClients`
+ */
 import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
@@ -9,9 +28,22 @@ import {
   fetchInventorySkus
 } from '../../utils/serviceClients';
 
+/**
+ * Reconciles an incoming POS checkout webhook against an active walk-in session (by explicit
+ * `session_id` or normalized 10-digit customer phone) or creates a `DIRECT_CHECKOUT` session,
+ * inserts the conversion record, logs the timeline transition, updates HO sales pacing, and
+ * stamps any matching `ho_price_exception_requests` ticket.
+ *
+ * @param req - Express request carrying POS invoice, customer, SKU, and payment fields
+ * @param res - Express response object
+ * @returns JSON reconciliation result (`MATCHED_WALKIN`, `DIRECT_CHECKOUT`, or `ALREADY_RECONCILED`)
+ * @throws {400} When `invoice_number` or `invoice_amount` is missing
+ * @throws {500} On database transaction failure
+ */
 export const handlePosWebhook = async (req: Request, res: Response) => {
   const connection = await pool.getConnection();
   try {
+    // Normalize camelCase/snake_case webhook payload fields from POS callers
     const session_id = req.body.session_id || req.body.sessionId;
     const rawBranchId = req.body.branch_id || req.body.branchId || req.body.branch || 'c9832255-2791-401d-88b5-a3d2c870c533';
     const pos_transaction_id = req.body.transaction_id || req.body.transactionId || null;
@@ -19,6 +51,7 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
     const invoice_amount = req.body.invoice_amount || req.body.invoiceAmount || req.body.netPayable || req.body.totalAmount;
     const customer_phone = req.body.customer_phone || req.body.customerPhone;
     const customer_name = req.body.customer_name || req.body.customerName;
+    // Map free-form payment method strings into canonical enum values
     const rawPayMethod = String(req.body.payment_method || req.body.paymentMethod || 'MIXED').toUpperCase();
     const payment_method = rawPayMethod === 'CASH'
       ? 'CASH'
@@ -128,6 +161,7 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
       );
     } else {
       // Update matched walk-in session to CONVERTED and enrich customer phone/name
+      // Clamp dwell_duration_seconds to >= 60s to avoid zero-second anomalies on rapid checkouts
       await connection.query(
         `UPDATE retail_walkin_sessions
          SET status = 'CONVERTED',
@@ -149,10 +183,12 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
     const productSku = req.body.product_sku || (Array.isArray(sold_skus) && sold_skus[0]?.sku ? sold_skus[0].sku : null);
     const serialNumber = req.body.serial_number || req.body.serialNumber || (Array.isArray(sold_skus) && sold_skus[0]?.serial ? sold_skus[0].serial : null);
 
+    // Resolve brand name from payload, inventory service SKU lookup, or product name heuristics
     let brandName: string | null = req.body.brand_name || null;
     if (!brandName && productSku) {
       try {
         const skus = await fetchInventorySkus(productSku, extractAuthHeader(req));
+        /** Inventory SKU record matching the sold product SKU code. */
         const matchedSku = skus.find((s: any) => String(s.sku_code || '').toUpperCase() === String(productSku).toUpperCase());
         if (matchedSku?.brand_name) brandName = matchedSku.brand_name;
       } catch {
@@ -282,6 +318,14 @@ export const handlePosWebhook = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Retired manual POS sale simulator endpoint. Always responds with HTTP 410 Gone
+ * directing callers to complete real checkout in the POS Terminal.
+ *
+ * @param _req - Unused Express request
+ * @param res - Express response object
+ * @returns HTTP 410 JSON error payload
+ */
 export const simulatePosSale = async (_req: Request, res: Response) => {
   return res.status(410).json({
     success: false,

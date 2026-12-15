@@ -1,7 +1,40 @@
+/**
+ * @module middleware/auth
+ * @description
+ * Authentication and RBAC permission-enforcement Express middleware for the
+ * IMAGO Footfall & Conversion Service.
+ *
+ * Supports dual authentication modes:
+ * 1. Direct Bearer JWT verification via `@image-mobiles-and-computers/auth-sdk` (`verifyImagoToken`).
+ * 2. Trusted API-gateway forwarded identity headers (`x-user-id`, `x-user-roles`,
+ *    `x-user-permissions`, `x-user-branch-id`, etc.) when requests arrive through
+ *    the IMAGO gateway without a raw Bearer header.
+ *
+ * Key exports:
+ * - `AuthenticatedUser`, `AuthRequest` interfaces
+ * - `authenticateJwt`: Strict authentication middleware (401 on missing/invalid auth)
+ * - `optionalAuthenticateJwt`: Non-blocking middleware for public/kiosk endpoints
+ * - `requirePermission`: Single permission guard (401/403)
+ * - `requireAnyPermission`: Any-of permission guard (401/403)
+ *
+ * Database tables touched: None directly.
+ *
+ * Service dependencies:
+ * - `@image-mobiles-and-computers/auth-sdk` for JWT signature/claim verification
+ * - `imago-iam-service` (via `fetchIamRolePermissions` in `utils/serviceClients`)
+ *   to hydrate role permissions when omitted from the JWT/gateway headers.
+ */
 import { Request, Response, NextFunction } from 'express';
 import { verifyImagoToken } from '@image-mobiles-and-computers/auth-sdk';
 import { fetchIamRolePermissions } from '../utils/serviceClients';
 
+/**
+ * Parses a comma-separated HTTP header value (or array of header values) into
+ * a trimmed, non-empty string array.
+ *
+ * @param val - Raw header value from `req.headers`.
+ * @returns Array of trimmed non-empty strings.
+ */
 function parseHeaderList(val: string | string[] | undefined): string[] {
   if (!val) return [];
   const raw = Array.isArray(val) ? val.join(',') : val;
@@ -11,8 +44,16 @@ function parseHeaderList(val: string | string[] | undefined): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Constructs an `AuthenticatedUser` object from trusted API-gateway headers
+ * (`x-user-id`, `x-user-roles`, `x-user-permissions`, etc.).
+ *
+ * @param req - Incoming Express request.
+ * @returns Populated `AuthenticatedUser` if `x-user-id` is a valid string; otherwise `null`.
+ */
 function buildUserFromGatewayHeaders(req: Request): AuthenticatedUser | null {
   const userId = req.headers['x-user-id'];
+  // Require a scalar string x-user-id header before trusting gateway context
   if (!userId || typeof userId !== 'string') return null;
   const roles = parseHeaderList(req.headers['x-user-roles'] || req.headers['x-user-role']);
   const permissions = parseHeaderList(req.headers['x-user-permissions'] || req.headers['x-permissions']);
@@ -23,12 +64,16 @@ function buildUserFromGatewayHeaders(req: Request): AuthenticatedUser | null {
     email: (req.headers['x-user-email'] as string) || '',
     department_id: (req.headers['x-user-dept-id'] as string) || null,
     branch_id: (req.headers['x-user-branch-id'] as string) || null,
+    // Default to STAFF if gateway did not forward explicit role names
     roles: roles.length > 0 ? roles : ['STAFF'],
     role_scopes: parseHeaderList(req.headers['x-user-role-scopes']) || ['BRANCH'],
     permissions
   };
 }
 
+/**
+ * Normalized user identity attached to `req.user` after authentication.
+ */
 export interface AuthenticatedUser {
   id: string;
   employee_code?: string;
@@ -41,16 +86,33 @@ export interface AuthenticatedUser {
   permissions: string[];
 }
 
+/**
+ * Express `Request` extended with an optional `user` property populated by
+ * `authenticateJwt` or `optionalAuthenticateJwt`.
+ */
 export interface AuthRequest extends Request {
   user?: AuthenticatedUser;
 }
 
+/**
+ * Strict JWT / gateway-header authentication middleware.
+ *
+ * Populates `req.user` from either a `Bearer` JWT or trusted gateway headers,
+ * and hydrates missing role permissions from IAM for non-`SUPER_ADMIN` users.
+ *
+ * @param req - Incoming Express `AuthRequest`.
+ * @param res - Express `Response` (sends `401` if unauthenticated or token invalid).
+ * @param next - Express `NextFunction` invoked on successful authentication.
+ * @returns Promise that resolves once authentication succeeds or a `401` response is sent.
+ */
 export const authenticateJwt = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    // Fall back to API-gateway forwarded identity headers when Bearer token is absent
     const gatewayUser = buildUserFromGatewayHeaders(req);
     if (gatewayUser) {
       req.user = gatewayUser;
+      // Hydrate permissions from IAM if the gateway omitted them (SUPER_ADMIN bypasses)
       if (req.user.permissions.length === 0 && req.user.roles.length > 0 && !req.user.roles.includes('SUPER_ADMIN')) {
         req.user.permissions = await fetchIamRolePermissions(req.user.roles);
       }
@@ -63,6 +125,7 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
 
   const token = authHeader.split(' ')[1];
   try {
+    // Verify JWT signature and decode claims via shared IMAGO Auth SDK
     const decoded = await verifyImagoToken(token);
     const headerPerms = parseHeaderList(req.headers['x-user-permissions'] || req.headers['x-permissions']);
     const headerBranchId = (req.headers['x-user-branch-id'] as string) || undefined;
@@ -76,9 +139,11 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
       branch_id: decoded.branchId || decoded.branch_id || headerBranchId,
       roles: decoded.roles || ['STAFF'],
       role_scopes: decoded.role_scopes || ['BRANCH'],
+      // Prefer token permissions, falling back to gateway-forwarded permissions
       permissions: (decoded.permissions && decoded.permissions.length > 0) ? decoded.permissions : headerPerms
     };
 
+    // Hydrate permissions from IAM if token/headers did not supply any
     if (req.user.permissions.length === 0 && req.user.roles.length > 0 && !req.user.roles.includes('SUPER_ADMIN')) {
       req.user.permissions = await fetchIamRolePermissions(req.user.roles);
     }
@@ -89,6 +154,17 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
   }
 };
 
+/**
+ * Non-blocking authentication middleware for public or kiosk-facing endpoints.
+ *
+ * Attempts to populate `req.user` from a `Bearer` token or gateway headers,
+ * but allows the request to proceed even if authentication is absent or invalid.
+ *
+ * @param req - Incoming Express `AuthRequest`.
+ * @param res - Express `Response`.
+ * @param next - Express `NextFunction` always invoked regardless of auth outcome.
+ * @returns Promise that resolves after calling `next()`.
+ */
 export const optionalAuthenticateJwt = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -120,6 +196,14 @@ export const optionalAuthenticateJwt = async (req: AuthRequest, res: Response, n
   next();
 };
 
+/**
+ * Middleware factory enforcing that the authenticated user possesses a specific
+ * RBAC permission code (or holds the `SUPER_ADMIN` role).
+ *
+ * @param permissionCode - Required permission identifier (e.g. `'footfall:walkin:write'`).
+ * @returns Express middleware that responds with `401` if unauthenticated or `403`
+ *   if the permission is missing.
+ */
 export const requirePermission = (permissionCode: string) => {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
@@ -145,12 +229,21 @@ export const requirePermission = (permissionCode: string) => {
   };
 };
 
+/**
+ * Middleware factory enforcing that the authenticated user possesses at least one
+ * of the supplied RBAC permission codes (or holds the `SUPER_ADMIN` role).
+ *
+ * @param permissionCodes - List of acceptable permission identifiers.
+ * @returns Express middleware that responds with `401` if unauthenticated or `403`
+ *   if none of the permissions are present.
+ */
 export const requireAnyPermission = (permissionCodes: string[]) => {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
       res.status(401).json({ success: false, message: 'Unauthenticated.' });
       return;
     }
+    // Super Admin global privilege bypass
     if (req.user.roles.includes('SUPER_ADMIN')) {
       next();
       return;

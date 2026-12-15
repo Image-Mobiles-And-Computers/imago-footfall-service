@@ -1,3 +1,21 @@
+/**
+ * @module VariantGrouper
+ * @description Groups flat inventory SKU Master rows into structured showroom kiosk variant
+ * matrices (color swatches x storage tiers) with live vault stock aggregation, novel-color
+ * extraction, hex resolution, and deterministic kiosk asset identity generation.
+ *
+ * Key Exports:
+ * - `SkuMasterInput`, `VariantMatrixCell`, `GroupedVariantsResult` interfaces
+ * - `resolveHexForColorName`, `deduplicateWords`, `parseStorageTier`, `parseColorMeta`,
+ *   `stripVariantSuffixes`, `generateKioskAssetIdentity`, `groupSkusIntoVariants`
+ *
+ * DB Tables / Schemas Touched:
+ * - None (pure transformation utility)
+ *
+ * Service Dependencies:
+ * - None
+ */
+/** Minimal SKU Master record consumed by the kiosk variant grouper. */
 export interface SkuMasterInput {
   sku_code: string;
   brand_name?: string | null;
@@ -7,6 +25,7 @@ export interface SkuMasterInput {
   mrp?: number | string | null;
 }
 
+/** Single (color, storage) cell in the kiosk variant matrix. */
 export interface VariantMatrixCell {
   skuCode: string;
   mrpPrice: number;
@@ -15,6 +34,7 @@ export interface VariantMatrixCell {
   colorName: string;
 }
 
+/** Grouped color swatches, storage tiers, 2D variant matrix, and total branch stock. */
 export interface GroupedVariantsResult {
   colorSwatches: Array<{
     color_id: string;
@@ -107,6 +127,12 @@ const HUE_KEYWORDS: Array<{ keys: string[]; hex: string }> = [
   { keys: ['slate', 'graphite', 'titanium', 'steel', 'silver', 'chrome', 'gray', 'grey'], hex: '#64748b' }
 ];
 
+/**
+ * Deterministically hashes an unknown color name into a muted metallic HSL color string.
+ *
+ * @param name - Color name string
+ * @returns CSS `hsl(...)` string
+ */
 function hashToMetallicHex(name: string): string {
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
@@ -114,8 +140,16 @@ function hashToMetallicHex(name: string): string {
   return `hsl(${hue}, 38%, 44%)`;
 }
 
+/**
+ * Resolves a hex (or deterministic HSL) color code for a finish name by checking known OEM
+ * finishes first, then hue keyword groups, and finally a deterministic metallic hash.
+ *
+ * @param name - Finish/color display name
+ * @returns Hex or HSL color string
+ */
 export function resolveHexForColorName(name: string): string {
   const low = String(name || '').toLowerCase();
+  /** Known OEM color entry matching the lowercase finish name. */
   const known = KNOWN_COLORS.find((c) => c.name.toLowerCase() === low || low.includes(c.name.toLowerCase()));
   if (known) return known.hex;
   for (const group of HUE_KEYWORDS) {
@@ -124,6 +158,12 @@ export function resolveHexForColorName(name: string): string {
   return hashToMetallicHex(low || 'standard');
 }
 
+/**
+ * Collapses consecutive duplicate words (case-insensitive) from noisy model strings.
+ *
+ * @param input - Raw model or color string
+ * @returns Deduplicated string
+ */
 export function deduplicateWords(input: string): string {
   const words = String(input || '').trim().split(/\s+/);
   const out: string[] = [];
@@ -135,12 +175,29 @@ export function deduplicateWords(input: string): string {
   return out.join(' ');
 }
 
+/**
+ * Extracts the storage capacity tier (e.g. `256GB`, `1TB`) from a model or SKU string.
+ *
+ * @param text - Model name or SKU code
+ * @returns Normalized storage tier or `'Standard'` if none found
+ */
 export function parseStorageTier(text: string): string {
   const m = String(text || '').match(/(\d+(?:\.\d+)?)\s*(TB|GB)/i);
   if (!m) return 'Standard';
   return `${m[1]}${m[2].toUpperCase()}`;
 }
 
+/**
+ * Extracts normalized color metadata (`colorId`, `name`, `hex`) using a 3-layer fallback:
+ * 1. Explicit `variant_attributes_json` color/hex fields.
+ * 2. Known OEM finish names or SKU suffix codes (e.g. `DES`, `BLK`, `NAT`).
+ * 3. Novel color phrase appearing after the storage tier token.
+ *
+ * @param text - Model name or description
+ * @param attrs - Optional parsed or JSON-string `variant_attributes_json`
+ * @param skuCode - Optional canonical SKU code for suffix matching
+ * @returns Normalized `{ colorId, name, hex }`
+ */
 export function parseColorMeta(
   text: string,
   attrs?: any,
@@ -161,6 +218,7 @@ export function parseColorMeta(
 
   const candidate = deduplicateWords(String(text || ''));
   const low = candidate.toLowerCase();
+  /** Known OEM color entry detected within the normalized candidate text. */
   const matched = KNOWN_COLORS.find((c) => low.includes(c.name.toLowerCase()));
   if (matched) {
     const colorId = matched.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
@@ -191,6 +249,12 @@ export function parseColorMeta(
   return { colorId: 'standard_finish', name: 'Standard Finish', hex: rawAttrHex || '#334155' };
 }
 
+/**
+ * Strips storage tiers and known color names from a model string to derive the base family name.
+ *
+ * @param modelName - Full variant model name
+ * @returns Clean base model name
+ */
 export function stripVariantSuffixes(modelName: string): string {
   let clean = deduplicateWords(modelName);
   clean = clean.replace(/\b\d+(?:\.\d+)?\s*(?:TB|GB)\b/gi, ' ');
@@ -200,12 +264,27 @@ export function stripVariantSuffixes(modelName: string): string {
   return deduplicateWords(clean).replace(/[-–/]+$/, '').trim();
 }
 
+/**
+ * Generates a unique 3D kiosk asset ID (`asset-3d-...`), uppercase `productFamilyKey`, and
+ * clean `baseModelName`, avoiding collisions with `existingIds`.
+ *
+ * @param brand - Brand name
+ * @param modelName - Raw model name
+ * @param existingIds - Existing asset IDs to avoid colliding with
+ * @returns `{ kioskAssetId, productFamilyKey, baseModelName }`
+ */
 export function generateKioskAssetIdentity(
   brand: string,
   modelName: string,
   existingIds: string[] = []
 ): { kioskAssetId: string; productFamilyKey: string; baseModelName: string } {
   const baseModelName = stripVariantSuffixes(modelName) || 'Flagship Device';
+  /**
+   * Converts an input string into a lowercase URL/ID-safe hyphenated slug.
+   *
+   * @param s - Input brand or model string
+   * @returns Hyphenated lowercase slug
+   */
   const slug = (s: string) =>
     String(s || '')
       .toLowerCase()
@@ -232,10 +311,20 @@ export function generateKioskAssetIdentity(
   return { kioskAssetId, productFamilyKey, baseModelName };
 }
 
+/**
+ * Groups an array of `SkuMasterInput` records (excluding `SERVICE_REPAIR` SKUs) into
+ * deduplicated color swatches, storage tiers, and a 2D `variantMatrix[colorId][storageLabel]`
+ * enriched with branch vault stock counts.
+ *
+ * @param skus - Canonical SKU Master rows belonging to a product family
+ * @param stockBySku - Map of `sku_code` -> available vault quantity
+ * @returns `GroupedVariantsResult`
+ */
 export function groupSkusIntoVariants(
   skus: SkuMasterInput[],
   stockBySku: Record<string, number> = {}
 ): GroupedVariantsResult {
+  /** Input SKUs excluding `SERVICE_REPAIR` entries. */
   const filtered = (skus || []).filter((s) => String(s.category_code || '').toUpperCase() !== 'SERVICE_REPAIR');
   const colorMap = new Map<string, { colorId: string; name: string; hex: string; stockCount: number }>();
   const storageMap = new Map<string, { tier: string; mrpPrice: number }>();
@@ -287,6 +376,7 @@ export function groupSkusIntoVariants(
     }
   }
 
+  /** Aggregated color swatch entries with live vault stock availability badges. */
   const colorSwatches = Array.from(colorMap.values()).map((c) => ({
     color_id: c.colorId,
     name: c.name,
@@ -296,6 +386,7 @@ export function groupSkusIntoVariants(
     badge: c.stockCount > 0 ? `${c.stockCount} In Vault` : 'Out of Stock'
   }));
 
+  /** Deduplicated storage tier options with minimum observed MRP pricing. */
   const storageVariants = Array.from(storageMap.values()).map((st, idx) => ({
     tier: st.tier,
     storage: st.tier,

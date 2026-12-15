@@ -1,3 +1,34 @@
+/**
+ * @module database/migrations/reconcile_conversions_pos_inventory
+ * @description
+ * One-shot cross-domain reconciliation script aligning historical
+ * `imago_footfall_db.retail_conversions` with `imago-pos-service` transactions
+ * and `imago-inventory-service` serialized stock.
+ *
+ * Execution steps:
+ * 1. Verifies/applies Migration 017 (`pos_transaction_id`, `serial_number`, and indexes).
+ * 2. Provisions opening OnePlus serialized stock via `inventory.serialized_item.provisioned`
+ *    if fewer than 20 non-demo `IN_STOCK` units exist.
+ * 3. Backfills orphan `retail_conversions` (missing from POS) by claiming matching
+ *    `IN_STOCK` serialized units, computing GST-inclusive tax splits, emitting
+ *    `inventory.serialized_item.sold` + `pos.transaction.backfill` events, and
+ *    updating `retail_conversions`.
+ * 4. Links completed retail POS `SALE` transactions that lack a corresponding
+ *    `retail_conversions` row (creating `CONVERTED` walk-in sessions when absent).
+ * 5. Runs post-reconciliation integrity verification counts.
+ *
+ * Key exports: None (standalone CLI script; invokes `run()` at module load).
+ *
+ * Database tables touched:
+ * - `imago_footfall_db.retail_conversions`
+ * - `imago_footfall_db.retail_walkin_sessions`
+ * - `imago_footfall_db.retail_brand_master`
+ *
+ * Service dependencies:
+ * - `imago-org-service`, `imago-inventory-service`, `imago-pos-service`,
+ *   `imago-hr-service`, and `@image-mobiles-and-computers/event-bus`
+ *   (via `utils/serviceClients`).
+ */
 import mysql from 'mysql2/promise';
 import crypto from 'node:crypto';
 import { v4 as uuidv4 } from 'uuid';
@@ -14,11 +45,18 @@ import {
   emitDomainEvent
 } from '../../utils/serviceClients';
 
+/**
+ * Generates a valid 15-digit Luhn-checksummed IMEI from a 14-digit numeric prefix.
+ *
+ * @param prefix14 - Seed string; non-digits are stripped and padded/truncated to 14 digits.
+ * @returns 15-digit IMEI string with trailing Luhn check digit.
+ */
 function generateLuhnImei(prefix14: string): string {
   const digits = prefix14.replace(/\D/g, '').slice(0, 14).padEnd(14, '0');
   let sum = 0;
   for (let i = 0; i < 14; i++) {
     let d = parseInt(digits[i], 10);
+    // Double every odd-indexed digit (0-based) per Luhn algorithm
     if (i % 2 === 1) {
       d *= 2;
       if (d > 9) d -= 9;
@@ -29,6 +67,12 @@ function generateLuhnImei(prefix14: string): string {
   return `${digits}${check}`;
 }
 
+/**
+ * Normalizes heterogeneous payment/tender labels into canonical POS tender enums.
+ *
+ * @param raw - Raw payment method string from conversion or POS payload.
+ * @returns One of `'CASH' | 'CARD' | 'UPI' | 'EMI' | 'VOUCHER'`.
+ */
 function normalizeTenderType(raw: string | null | undefined): 'CASH' | 'CARD' | 'UPI' | 'EMI' | 'VOUCHER' {
   const u = String(raw || 'UPI').toUpperCase();
   if (u.includes('CASH')) return 'CASH';
@@ -38,6 +82,12 @@ function normalizeTenderType(raw: string | null | undefined): 'CASH' | 'CARD' | 
   return 'UPI';
 }
 
+/**
+ * Maps free-form brand or product model strings to a canonical OEM brand name.
+ *
+ * @param brand - Raw brand or product name string.
+ * @returns Canonical brand name (defaults to `'Apple'` if unrecognized).
+ */
 function canonicalBrandMatch(brand: string | null | undefined): string {
   const b = String(brand || '').toLowerCase();
   if (b.includes('apple') || b.includes('iphone') || b.includes('macbook') || b.includes('ipad')) return 'Apple';
@@ -55,6 +105,12 @@ function canonicalBrandMatch(brand: string | null | undefined): string {
   return 'Apple';
 }
 
+/**
+ * Executes the 5-step conversion/POS/inventory reconciliation workflow inside a
+ * database transaction and exits with code `1` on unrecoverable failure.
+ *
+ * @returns Promise that resolves after integrity verification and connection cleanup.
+ */
 async function run() {
   const conn = await mysql.createConnection({
     host: process.env.DB_HOST || '127.0.0.1',
@@ -78,6 +134,7 @@ async function run() {
     if (!existingCols.has('serial_number')) {
       await conn.query(`ALTER TABLE imago_footfall_db.retail_conversions ADD COLUMN serial_number VARCHAR(64) NULL AFTER product_sku`);
     }
+    // Create lookup indexes idempotently for invoice, POS txn, and serial reconciliation
     for (const [idxName, col] of [
       ['idx_rc_invoice_number', 'invoice_number'],
       ['idx_rc_pos_txn_id', 'pos_transaction_id'],
@@ -94,7 +151,7 @@ async function run() {
     }
     console.log('✅ Migration 017 verified.');
 
-    // Load lookup maps via service clients
+    // Load lookup maps via service clients in parallel
     const [
       branches,
       users,
@@ -164,6 +221,12 @@ async function run() {
     }
 
     const [brandMasters]: any = await conn.query(`SELECT id, code, name FROM imago_footfall_db.retail_brand_master`);
+    /**
+     * Resolves a canonical brand name to its matching `retail_brand_master` record.
+     *
+     * @param brandName - Canonical brand name to match against master records
+     * @returns Matching brand master row, or `null` if none found
+     */
     const findBrandMaster = (brandName: string) => {
       const target = brandName.toLowerCase();
       return (
@@ -174,6 +237,7 @@ async function run() {
     };
 
     console.log('\n=== Step 2: Ensure OnePlus Opening Stock Cushion (+20 serialized units if < 20 IN_STOCK) ===');
+    /** In-stock, non-demo serialized OnePlus items currently available in inventory. */
     const opInStockItems = allSerials.filter((si: any) => {
       const s = skuByKey.get(String(si.sku_id)) || skuByKey.get(String(si.sku_code));
       return String(s?.brand_name || '').toLowerCase().includes('oneplus') &&
@@ -182,6 +246,8 @@ async function run() {
     });
     const opInStock = opInStockItems.length;
     if (opInStock < 20) {
+      // Exclude service spare parts (PART-*) and prioritize flagship MRP SKUs
+      /** Non-spare-part OnePlus SKUs sorted by descending MRP for opening stock provisioning. */
       const opSkus = allSkus
         .filter((s: any) => String(s.brand_name || '').toLowerCase().includes('oneplus') && !String(s.sku_code || '').startsWith('PART-'))
         .sort((a: any, b: any) => Number(b.mrp || 0) - Number(a.mrp || 0));
@@ -200,6 +266,7 @@ async function run() {
             const sku = opSkus[i % opSkus.length];
             const imei = generateLuhnImei(`8692410726${String(seq++).padStart(4, '0')}`);
             const itemId = `ser-op-grn-${uuidv4().slice(0, 10)}`;
+            // Approximate landed cost at 82% of MRP for opening stock valuation
             const landedCost = Math.round(Number(sku.mrp || 54999) * 0.82 * 100) / 100;
             const payload = { action: 'GRN_OPENING_STOCK', skuCode: sku.sku_code, imei, branchCode: alloc.branchCode, grn: 'GRN-2026-OP-OPENING' };
             const hash = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
@@ -239,11 +306,13 @@ async function run() {
       LEFT JOIN imago_footfall_db.retail_walkin_sessions ws ON ws.id = rc.session_id
       ORDER BY rc.converted_at ASC
     `);
+    /** Retail conversion records that have no matching POS transaction by invoice number. */
     const orphanConvs = allConvs.filter((rc: any) => !posByInvoice.has(String(rc.invoice_number)));
     console.log(`Found ${orphanConvs.length} orphan retail_conversions without POS entries.`);
 
     await conn.beginTransaction();
     let backfilledCount = 0;
+    // Track claimed item IDs in memory so two conversions never claim the same serial
     const claimedItemIds = new Set<string>();
 
     for (const rc of orphanConvs) {
@@ -255,6 +324,8 @@ async function run() {
       const bm = findBrandMaster(canonicalBrand);
       const targetAmt = Number(rc.invoice_amount || 79900);
 
+      // Rank available non-demo IN_STOCK serials: prefer branch warehouse, then central, then closest MRP
+      /** Candidate in-stock non-demo serialized items for the conversion's brand, ranked by warehouse and MRP proximity. */
       const serialCandidates = allSerials
         .filter((si: any) => {
           if (claimedItemIds.has(si.item_id)) return false;
@@ -264,6 +335,12 @@ async function run() {
           return String(s.brand_name || '').toLowerCase().includes(canonicalBrand.toLowerCase());
         })
         .sort((a: any, b: any) => {
+          /**
+           * Ranks a serialized item's location priority (0 = branch warehouse, 1 = central warehouse, 2 = other).
+           *
+           * @param si - Serialized inventory item record
+           * @returns Numeric location rank for sorting
+           */
           const locRank = (si: any) => si.current_location_id === preferredWhId ? 0 : si.current_location_id === centralWhId ? 1 : 2;
           const lr = locRank(a) - locRank(b);
           if (lr !== 0) return lr;
@@ -281,6 +358,7 @@ async function run() {
       claimedItemIds.add(rawUnit.item_id);
       const unitSku = skuByKey.get(String(rawUnit.sku_id)) || skuByKey.get(String(rawUnit.sku_code)) || {};
       const serialOrImei = rawUnit.imei_1 || rawUnit.serial_no;
+      // Back-calculate GST-exclusive subtotal and CGST/SGST split preserving exact net total
       const gstRate = Number(unitSku.gst_rate_pct || 18);
       const subtotalExclTax = Math.round((targetAmt / (1 + gstRate / 100)) * 100) / 100;
       const totalTax = Math.round((targetAmt - subtotalExclTax) * 100) / 100;
@@ -361,6 +439,8 @@ async function run() {
     const convInvoiceSet = new Set(existingConvRows.map((r: any) => String(r.invoice_number)));
     const convTxnIdSet = new Set(existingConvRows.map((r: any) => String(r.pos_transaction_id)));
 
+    // Only reconcile completed retail showroom (BR-SH-*) sales not already recorded in retail_conversions
+    /** Completed retail showroom POS sale transactions not yet linked to `retail_conversions`. */
     const unlinkedPos = posTxns.filter((t: any) =>
       t.transaction_type === 'SALE' &&
       t.transaction_status === 'COMPLETED' &&
@@ -383,6 +463,7 @@ async function run() {
       const usr = emp?.user_id ? userById.get(String(emp.user_id)) : pt.sales_executive_id ? userById.get(String(pt.sales_executive_id)) : null;
       const empFullName = (usr?.full_name || emp?.employee_code || '').trim() || 'Showroom Associate';
 
+      // Verify existing footfall_session_id or synthesize a CONVERTED walk-in session for POS-direct sales
       let sessionId = pt.footfall_session_id || null;
       if (sessionId) {
         const [wsCheck]: any = await conn.query(`SELECT id FROM imago_footfall_db.retail_walkin_sessions WHERE id = ? LIMIT 1`, [sessionId]);
@@ -434,6 +515,7 @@ async function run() {
               ? 'FINANCE_EMI'
               : 'MIXED';
 
+      /** Normalized line-item SKU payload derived from POS transaction items. */
       const soldSkus = items.map((x: any) => {
         const xSku = skuByKey.get(String(x.sku_code || '')) || skuByKey.get(String(x.sku_id || ''));
         return {

@@ -1,9 +1,38 @@
+/**
+ * @module database/seeds/seed-footfall-taxonomies
+ * @description
+ * Master catalog and sample walk-in seeder for `imago_footfall_db`.
+ *
+ * Loads JSON fixture datasets (`brands.json`, `categories.json`, `taxonomies.json`,
+ * `products.json`) into the footfall master tables, emits `catalog.sku.upserted`
+ * events for Inventory/WMS parity, and optionally generates realistic today-dated
+ * walk-in, conversion, and lost-opportunity records. Supports both programmatic
+ * invocation (`seedFootfallData`) and CLI flags (`--fresh`, `--brands-only`, etc.).
+ *
+ * Key exports:
+ * - `SeedOptions`: CLI/programmatic filter and reset flags
+ * - `seedBrands`, `seedCategories`, `seedTaxonomies`, `seedProducts`,
+ *   `seedSampleSessions`, `seedFootfallData`
+ *
+ * Database tables touched:
+ * - `retail_brand_master`, `retail_category_master`, `retail_reason_taxonomies`,
+ *   `retail_product_master`, `retail_walkin_sessions`, `retail_conversions`,
+ *   `retail_lost_opportunities`, `retail_session_timeline`
+ *
+ * Service dependencies:
+ * - `imago-org-service` (via `fetchOrgBranches`, `fetchOrgUsers`)
+ * - `@image-mobiles-and-computers/event-bus` (via `emitDomainEvent` for `catalog.sku.upserted`)
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { fetchOrgBranches, fetchOrgUsers, emitDomainEvent } from '../../utils/serviceClients';
 
+/**
+ * Configuration flags controlling which master catalogs or sample datasets
+ * `seedFootfallData` truncates and populates.
+ */
 export interface SeedOptions {
   fresh?: boolean;
   brandsOnly?: boolean;
@@ -14,6 +43,12 @@ export interface SeedOptions {
   skipSample?: boolean;
 }
 
+/**
+ * Upserts retail brand definitions from `data/brands.json` into `retail_brand_master`.
+ *
+ * @param connection - Active MySQL transaction connection.
+ * @returns Number of brand records processed (`0` if `brands.json` is absent).
+ */
 export async function seedBrands(connection: any): Promise<number> {
   const filePath = path.join(__dirname, 'data', 'brands.json');
   if (!fs.existsSync(filePath)) {
@@ -39,6 +74,12 @@ export async function seedBrands(connection: any): Promise<number> {
   return brands.length;
 }
 
+/**
+ * Upserts retail product categories from `data/categories.json` into `retail_category_master`.
+ *
+ * @param connection - Active MySQL transaction connection.
+ * @returns Number of category records processed (`0` if `categories.json` is absent).
+ */
 export async function seedCategories(connection: any): Promise<number> {
   const filePath = path.join(__dirname, 'data', 'categories.json');
   if (!fs.existsSync(filePath)) {
@@ -62,6 +103,13 @@ export async function seedCategories(connection: any): Promise<number> {
   return categories.length;
 }
 
+/**
+ * Upserts non-conversion / walk-out reason taxonomies from `data/taxonomies.json`
+ * into `retail_reason_taxonomies`.
+ *
+ * @param connection - Active MySQL transaction connection.
+ * @returns Number of taxonomy records processed (`0` if `taxonomies.json` is absent).
+ */
 export async function seedTaxonomies(connection: any): Promise<number> {
   const filePath = path.join(__dirname, 'data', 'taxonomies.json');
   if (!fs.existsSync(filePath)) {
@@ -88,6 +136,13 @@ export async function seedTaxonomies(connection: any): Promise<number> {
   return taxonomies.length;
 }
 
+/**
+ * Upserts master product SKUs from `data/products.json` into `retail_product_master`
+ * and publishes `catalog.sku.upserted` domain events for downstream Inventory/WMS sync.
+ *
+ * @param connection - Active MySQL transaction connection.
+ * @returns Number of valid products seeded or updated.
+ */
 export async function seedProducts(connection: any): Promise<number> {
   const filePath = path.join(__dirname, 'data', 'products.json');
   if (!fs.existsSync(filePath)) {
@@ -96,7 +151,7 @@ export async function seedProducts(connection: any): Promise<number> {
   }
   const products = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
 
-  // Pre-load brand and category maps for fast lookup
+  // Pre-load brand and category maps for fast foreign-key resolution
   const [brands]: any = await connection.query('SELECT id, code, name FROM retail_brand_master');
   const [categories]: any = await connection.query('SELECT id, code, name FROM retail_category_master');
 
@@ -115,6 +170,7 @@ export async function seedProducts(connection: any): Promise<number> {
     const brand = brandMap.get(p.brand_code);
     const category = categoryMap.get(p.category_code);
 
+    // Skip orphan fixtures whose brand_code or category_code is not seeded
     if (!brand) {
       console.warn(`[Footfall Seeder] Skipping product "${p.model_name}": unknown brand_code "${p.brand_code}"`);
       continue;
@@ -124,6 +180,7 @@ export async function seedProducts(connection: any): Promise<number> {
       continue;
     }
 
+    // Derive a deterministic SKU code if omitted in fixture JSON, and default cost_price to 82% of MSRP
     const skuCode = p.sku_code || `SKU-${brand.code.substring(0, 4)}-${p.model_name.toUpperCase().replace(/[^A-Z0-9]/g, '').substring(0, 10)}${p.default_variant ? '-' + p.default_variant.toUpperCase().replace(/[^A-Z0-9]/g, '').substring(0, 4) : ''}`;
     const trackingType = p.tracking_type || 'SERIALIZED_IMEI';
     const hsnCode = p.hsn_code || '85171300';
@@ -174,6 +231,14 @@ export async function seedProducts(connection: any): Promise<number> {
   return count;
 }
 
+/**
+ * Generates realistic today-dated walk-in sessions (`CONVERTED`, `LOST`, `ENGAGED`,
+ * and unassisted `ENTERED`) along with linked `retail_conversions` and
+ * `retail_lost_opportunities` rows for demo/QA environments.
+ *
+ * @param connection - Active MySQL transaction connection.
+ * @returns Number of sample walk-in sessions inserted/updated.
+ */
 export async function seedSampleSessions(connection: any): Promise<number> {
   const branches = (await fetchOrgBranches()).slice(0, 4);
   const indiranagarBranch = branches.find((b: any) => b.name?.includes('Indiranagar')) || branches[0];
@@ -192,7 +257,7 @@ export async function seedSampleSessions(connection: any): Promise<number> {
   const today = new Date().toISOString().slice(0, 10);
   console.log(`[Footfall Seeder] Generating realistic retail walk-ins, conversions, and lost opportunities for ${today}...`);
 
-  // Fetch sample products for realistic loss and conversion references
+  // Fetch sample products and taxonomies for realistic loss and conversion references
   const [iphoneRows]: any = await connection.query(`SELECT id, brand_id, model_name, msrp FROM retail_product_master WHERE model_name LIKE '%iPhone 16 Pro 128GB%' LIMIT 1`);
   const [macbookRows]: any = await connection.query(`SELECT id, brand_id, model_name, msrp FROM retail_product_master WHERE model_name LIKE '%MacBook Air 13"%' LIMIT 1`);
   const [s24UltraRows]: any = await connection.query(`SELECT id, brand_id, model_name, msrp FROM retail_product_master WHERE model_name LIKE '%Galaxy S24 Ultra%' LIMIT 1`);
@@ -426,6 +491,14 @@ export async function seedSampleSessions(connection: any): Promise<number> {
   return sampleWalkins.length;
 }
 
+/**
+ * Orchestrates transactional seeding of footfall master catalogs and optional
+ * sample floor sessions according to `options`.
+ *
+ * @param options - Flags selecting fresh truncate, single-table mode, or skipping sample sessions.
+ * @returns Promise that resolves once the transaction commits and the connection is released.
+ * @throws Re-throws any SQL or filesystem error after rolling back the transaction.
+ */
 export async function seedFootfallData(options: SeedOptions = {}): Promise<void> {
   const connection = await pool.getConnection();
 
@@ -434,6 +507,7 @@ export async function seedFootfallData(options: SeedOptions = {}): Promise<void>
     await connection.beginTransaction();
 
     if (options.fresh) {
+      // Temporarily disable FK checks to truncate child/parent tables in clean order
       console.log('[Footfall Seeder] ⚠️ Cleaning existing tables for fresh re-seed...');
       await connection.query('SET FOREIGN_KEY_CHECKS = 0;');
       await connection.query('TRUNCATE TABLE retail_conversions;');

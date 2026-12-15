@@ -1,7 +1,34 @@
+/**
+ * @module database/seeds/seed-greeting-concierge
+ * @description
+ * Idempotent seeder for the Greeting Concierge module in `imago_footfall_db`.
+ *
+ * Provisions Head Office welcome campaigns, multi-terminal entrance greeting
+ * iPads/desks across flagship and standard showrooms, and initial floor-presence
+ * statuses (`AVAILABLE`, `ENGAGED`, `ON_BREAK`) for active retail HR staff.
+ *
+ * Key exports:
+ * - `seedGreetingConcierge`: Transactional seeder function (also runnable as CLI).
+ *
+ * Database tables touched:
+ * - `retail_greeting_ho_campaigns`
+ * - `retail_greeting_terminals`
+ * - `retail_staff_floor_status`
+ *
+ * Service dependencies:
+ * - `imago-hr-service` (via `fetchHrEmployees`, `fetchHrBrands` in `utils/serviceClients`).
+ */
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { fetchHrEmployees, fetchHrBrands } from '../../utils/serviceClients';
 
+/**
+ * Seeds Head Office greeting campaigns, showroom greeting terminals, and
+ * initial staff floor-presence records inside a single MySQL transaction.
+ *
+ * @returns Promise that resolves once all records are committed and the connection is released.
+ * @throws Re-throws any database or service error after rolling back the transaction.
+ */
 export async function seedGreetingConcierge(): Promise<void> {
   const connection = await pool.getConnection();
   try {
@@ -9,7 +36,6 @@ export async function seedGreetingConcierge(): Promise<void> {
     await connection.beginTransaction();
 
     // 1. Canonical Showroom branch IDs
-
     const indiranagarId = 'c9832255-2791-401d-88b5-a3d2c870c533';
     const koramangalaId = '830f08dd-12d9-49da-86e8-b52a55d2eda5';
     const jayanagarId   = 'b9b0ae39-54d9-4322-9448-0c917d79de93';
@@ -123,9 +149,10 @@ export async function seedGreetingConcierge(): Promise<void> {
       `, [t.id, t.branch_id, t.terminal_code, t.device_name, t.ip_address, t.ho_fleet_group, t.active_ho_campaign_id]);
     }
 
-    // 4. Seed Floor Presence for Showroom Staff
+    // 4. Seed Floor Presence for Showroom Staff from HR directory
     const [hrEmployees, hrBrands] = await Promise.all([fetchHrEmployees(), fetchHrBrands()]);
     const brandMap = new Map<string, string>(hrBrands.map((b: any) => [b.id, b.brand_name || b.name]));
+    /** Active retail division employees mapped to their floor presence seed attributes. */
     const allRetailStaff = hrEmployees
       .filter((e: any) => e.division === 'RETAIL' && e.status === 'ACTIVE')
       .map((e: any) => ({
@@ -141,6 +168,7 @@ export async function seedGreetingConcierge(): Promise<void> {
       let status = 'AVAILABLE';
       let zone = 'General Sales Floor';
 
+      // Assign realistic floor zone and initial availability status per role/index
       if (emp.brand_name?.includes('Samsung')) {
         zone = 'Samsung Experience Zone';
       } else if (emp.designation?.includes('Technician')) {

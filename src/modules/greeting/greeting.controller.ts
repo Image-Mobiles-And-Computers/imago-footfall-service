@@ -1,3 +1,26 @@
+/**
+ * @module GreetingController
+ * @description Handles Entrance Greeter Station operations: 3-second quick walk-in intake,
+ * fast customer phone lookup, floor staff presence board, routing recommendations, virtual
+ * queue token lifecycle, Head Office (HO) greeting broadcast campaigns, and hardware
+ * greeting terminal registration/heartbeat/fleet monitoring.
+ *
+ * Key Exports:
+ * - `quickIntakeWalkIn`, `lookupCustomerByPhone`, `getStaffFloorPresence`, `updateStaffFloorStatus`
+ * - `getRoutingRecommendation`, `issueQueueToken`, `getActiveQueueTokens`, `callQueueToken`, `updateQueueTokenStatus`
+ * - `getActiveHoCampaigns`, `getGreetingBroadcastStatus`, `createHoCampaign`, `updateHoCampaign`, `toggleBrandBroadcast`
+ * - `getGreetingTerminals`, `updateGreetingTerminal`, `registerGreetingTerminal`, `recordTerminalHeartbeat`, `getFleetOverview`, `disconnectTerminal`, `pinTerminalCampaign`
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_walkin_sessions`, `retail_greeting_logs`, `retail_greeting_terminals`,
+ *   `retail_staff_floor_status`, `retail_session_timeline`, `retail_greeting_ho_campaigns`,
+ *   `retail_brand_master`, `retail_conversions`
+ *
+ * Service Dependencies:
+ * - `PresenceService`, `RoutingEngine`, `QueueService`
+ * - `resolveBranchScope`, `isGlobalUser`
+ * - `fetchOrgBranches`, `fetchOrgUsers`, `fetchNplVipClients`, `emitDomainEvent`
+ */
 import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
@@ -17,8 +40,16 @@ import {
 } from '../../utils/serviceClients';
 
 /**
- * 3-Second Quick Intake at Greeting Desk
- * Creates walk-in session, logs greeting record, marks staff ENGAGED, and sets SERVICE_ONLY flag if applicable.
+ * 3-Second Quick Intake at Greeting Desk.
+ * Creates a walk-in session, resolves/auto-registers the greeting terminal, checks VIP/spend
+ * history (auto-enrolling new/returning shoppers), logs `retail_greeting_logs`, marks assigned
+ * staff `ENGAGED` on the floor, and sets `SERVICE_ONLY` when applicable.
+ *
+ * @param req - Authenticated/optional-auth request with intake payload
+ * @param res - Express response object
+ * @returns HTTP 201 with created session and greeting metadata
+ * @throws {400} When `branch_id` cannot be resolved
+ * @throws {500} On database transaction failure
  */
 export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
@@ -256,8 +287,13 @@ export const quickIntakeWalkIn = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Fast Customer Lookup by Phone Number (< 100ms)
+ * Fast Customer Lookup by Phone Number (< 100ms).
  * Used by Greeter Console during live keypad entry to auto-detect VIP status and returning history.
+ *
+ * @param req - Request with `query.phone`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data: { exists, ... } }`
+ * @throws {500} On database query failure
  */
 export const lookupCustomerByPhone = async (req: AuthRequest, res: Response) => {
   try {
@@ -342,7 +378,12 @@ export const lookupCustomerByPhone = async (req: AuthRequest, res: Response) => 
 };
 
 /**
- * Live Floor Presence Board
+ * Retrieves the real-time floor staff presence board for the scoped branch (or all branches).
+ *
+ * @param req - Request with optional `query.branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data: PresenceSummary }`
+ * @throws {500} On presence aggregation failure
  */
 export const getStaffFloorPresence = async (req: AuthRequest, res: Response) => {
   try {
@@ -356,7 +397,13 @@ export const getStaffFloorPresence = async (req: AuthRequest, res: Response) => 
 };
 
 /**
- * Update Staff Floor Status
+ * Updates a staff member's floor presence status (`AVAILABLE`, `ENGAGED`, `ON_BREAK`, `LOGGED_OUT`).
+ *
+ * @param req - Authenticated request with `params.employee_id` and `body.status`, `body.branch_id`, `body.floor_zone`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {400} When `employee_id` or `branch_id` is missing
+ * @throws {500} On database failure
  */
 export const updateStaffFloorStatus = async (req: AuthRequest, res: Response) => {
   try {
@@ -383,7 +430,13 @@ export const updateStaffFloorStatus = async (req: AuthRequest, res: Response) =>
 };
 
 /**
- * Intelligent Routing Engine Recommendation
+ * Evaluates the intelligent routing engine to recommend the best floor associate or queue token.
+ *
+ * @param req - Request with `branch_id`, optional category, brand, phone, and `is_service_inquiry`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data: RoutingRecommendation }`
+ * @throws {400} When `branch_id` cannot be resolved
+ * @throws {500} On routing evaluation failure
  */
 export const getRoutingRecommendation = async (req: AuthRequest, res: Response) => {
   try {
@@ -419,7 +472,13 @@ export const getRoutingRecommendation = async (req: AuthRequest, res: Response) 
 };
 
 /**
- * Peak-Hour Virtual Queue Token Issue
+ * Issues a peak-hour virtual queue token and returns the formatted customer SMS payload.
+ *
+ * @param req - Request with `branch_id`, `customer_phone`, `category_id`, and optional `customer_name`, `requested_brand_id`, `prefix`
+ * @param res - Express response object
+ * @returns HTTP 201 with issued `QueueTokenRecord`
+ * @throws {400} When `branch_id`, `customer_phone`, or `category_id` is missing
+ * @throws {500} On database failure
  */
 export const issueQueueToken = async (req: AuthRequest, res: Response) => {
   try {
@@ -453,7 +512,13 @@ export const issueQueueToken = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Get Active Queue Tokens for Branch
+ * Retrieves active (`WAITING` and `CALLED`) virtual queue tokens for a showroom branch.
+ *
+ * @param req - Request with `query.branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {400} When `branch_id` cannot be resolved
+ * @throws {500} On database failure
  */
 export const getActiveQueueTokens = async (req: AuthRequest, res: Response) => {
   try {
@@ -471,7 +536,12 @@ export const getActiveQueueTokens = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Call Next Queue Token
+ * Marks a queue token as `CALLED` by the authenticated staff member.
+ *
+ * @param req - Authenticated request with `params.id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
  */
 export const callQueueToken = async (req: AuthRequest, res: Response) => {
   try {
@@ -486,7 +556,12 @@ export const callQueueToken = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Update Queue Token Status
+ * Updates a virtual queue token's status (`ENGAGED`, `CANCELLED`, or `NO_SHOW`).
+ *
+ * @param req - Authenticated request with `params.id` and `body.status`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
  */
 export const updateQueueTokenStatus = async (req: AuthRequest, res: Response) => {
   try {
@@ -501,7 +576,12 @@ export const updateQueueTokenStatus = async (req: AuthRequest, res: Response) =>
 };
 
 /**
- * Get Active HO Sales Greeting Campaigns
+ * Lists active Head Office (HO) sales greeting campaigns applicable to the requested `branch_id`.
+ *
+ * @param req - Request with optional `query.branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
  */
 export const getActiveHoCampaigns = async (req: AuthRequest, res: Response) => {
   try {
@@ -540,9 +620,14 @@ export const getActiveHoCampaigns = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Real-Time Greeting Broadcast Live Synchronization Status Endpoint
+ * Real-Time Greeting Broadcast Live Synchronization Status Endpoint.
  * Returns lightweight signature based on active campaigns and terminal assignment.
  * Enables physical greeting tablets to detect backend updates in < 8s without heavy payloads.
+ *
+ * @param req - Request with optional `branch_id`, `terminal_code`, and `client_signature`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, changed, signature, ... }`
+ * @throws {500} On database failure
  */
 export const getGreetingBroadcastStatus = async (req: AuthRequest, res: Response) => {
   try {
@@ -614,10 +699,17 @@ export const getGreetingBroadcastStatus = async (req: AuthRequest, res: Response
 };
 
 /**
- * Create / Update HO Campaign (Enforcing RBAC ho:sales:greet:manage)
+ * Creates a new HO greeting broadcast campaign (RBAC restricted to HO commercial leadership).
+ *
+ * @param req - Authenticated request with campaign details, media URLs, targeting scope, and dates
+ * @param res - Express response object
+ * @returns HTTP 201 with `{ id: campaignId }`
+ * @throws {403} When caller lacks HO commercial leadership role
+ * @throws {500} On database failure
  */
 export const createHoCampaign = async (req: AuthRequest, res: Response) => {
   try {
+    /** Normalized role names extracted from the authenticated user context. */
     const roles: string[] = (req.user?.roles || []).map((r: any) => typeof r === 'string' ? r : r.name);
     const isHoAuthorized = isGlobalUser(req) || roles.some(r => 
       ['SUPER_ADMIN', 'HO_SALES_DIRECTOR', 'COMMERCIAL_OPS_MANAGER', 'HO_STAFF'].includes(r)
@@ -676,10 +768,17 @@ export const createHoCampaign = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Update Existing HO Campaign or Toggle Active Status (RBAC Protected)
+ * Updates an existing HO greeting campaign or toggles its active status (RBAC restricted to HO leadership).
+ *
+ * @param req - Authenticated request with `params.id` and updatable campaign fields
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {403} When caller lacks HO commercial leadership role
+ * @throws {500} On database failure
  */
 export const updateHoCampaign = async (req: AuthRequest, res: Response) => {
   try {
+    /** Normalized role names extracted from the authenticated user context. */
     const roles: string[] = (req.user?.roles || []).map((r: any) => typeof r === 'string' ? r : r.name);
     const isHoAuthorized = isGlobalUser(req) || roles.some(r => 
       ['SUPER_ADMIN', 'HO_SALES_DIRECTOR', 'COMMERCIAL_OPS_MANAGER', 'HO_STAFF'].includes(r)
@@ -752,10 +851,18 @@ export const updateHoCampaign = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Bulk Toggle Brand Broadcast (Switch ON or OFF all campaigns for a specific brand across showrooms)
+ * Bulk toggles `is_active` across all HO greeting campaigns matching a brand name
+ * (RBAC restricted to HO commercial leadership).
+ *
+ * @param req - Authenticated request with `params.brand_name` and `body.is_active`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {403} When caller lacks HO commercial leadership role
+ * @throws {500} On database failure
  */
 export const toggleBrandBroadcast = async (req: AuthRequest, res: Response) => {
   try {
+    /** Normalized role names extracted from the authenticated user context. */
     const roles: string[] = (req.user?.roles || []).map((r: any) => typeof r === 'string' ? r : r.name);
     const isHoAuthorized = isGlobalUser(req) || roles.some(r => 
       ['SUPER_ADMIN', 'HO_SALES_DIRECTOR', 'COMMERCIAL_OPS_MANAGER', 'HO_STAFF'].includes(r)
@@ -792,7 +899,14 @@ export const toggleBrandBroadcast = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * List Greeting Terminals
+ * Lists registered hardware greeting terminals for the scoped branch, including connectivity
+ * status (`ONLINE` <= 15m, `STANDBY` <= 120m, else `OFFLINE`), today's intake count, and
+ * resolved branch/greeter names.
+ *
+ * @param req - Request with optional `query.branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database or org-service failure
  */
 export const getGreetingTerminals = async (req: AuthRequest, res: Response) => {
   try {
@@ -833,6 +947,7 @@ export const getGreetingTerminals = async (req: AuthRequest, res: Response) => {
       fetchOrgUsers(authHeader)
     ]);
 
+    /** Terminal rows enriched with resolved branch metadata and active greeter full names, sorted by branch and code. */
     const rows = rawRows
       .map((r: any) => {
         const br = findBranchInList(branches, r.branch_id);
@@ -856,7 +971,12 @@ export const getGreetingTerminals = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Update Terminal Unit Configuration (Campaign Assignment, Setup PIN, Hardware Details)
+ * Updates a greeting terminal's pinned HO campaign, setup PIN, device name, floor zone, or model.
+ *
+ * @param req - Authenticated request with `params.id` (UUID or `terminal_code`) and configuration fields
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
  */
 export const updateGreetingTerminal = async (req: AuthRequest, res: Response) => {
   try {
@@ -905,7 +1025,13 @@ export const updateGreetingTerminal = async (req: AuthRequest, res: Response) =>
 };
 
 /**
- * Register a New Greeting Terminal Unit (RBAC: Store Manager / IT Admin)
+ * Registers a new hardware greeting terminal unit for a branch (defaulting `paired_setup_pin` to `'4006'`).
+ *
+ * @param req - Authenticated request with `branch_id`, `terminal_code`, `device_name`, and optional hardware fields
+ * @param res - Express response object
+ * @returns HTTP 201 with `{ id, terminal_code }`
+ * @throws {400} When `branch_id`, `terminal_code`, or `device_name` is missing
+ * @throws {500} On database failure
  */
 export const registerGreetingTerminal = async (req: AuthRequest, res: Response) => {
   try {
@@ -942,7 +1068,13 @@ export const registerGreetingTerminal = async (req: AuthRequest, res: Response) 
 };
 
 /**
- * Record Terminal Heartbeat Telemetry (Auto-fired every 60s by active kiosk)
+ * Records a 60-second kiosk heartbeat (`last_heartbeat_at = NOW()`), optionally updating
+ * `active_greeter_id` and `ip_address`.
+ *
+ * @param req - Request with `params.id` (UUID or `terminal_code`) and optional `employee_id`, `ip_address`
+ * @param res - Express response object
+ * @returns JSON acknowledgment with ISO timestamp
+ * @throws {500} On database failure
  */
 export const recordTerminalHeartbeat = async (req: AuthRequest, res: Response) => {
   try {
@@ -969,10 +1101,17 @@ export const recordTerminalHeartbeat = async (req: AuthRequest, res: Response) =
 };
 
 /**
- * Get HO Sales Fleet Overview across all Showrooms & Greeting Units
+ * Returns the HO Sales Fleet Overview across all showrooms and greeting units, including
+ * online/offline summary counts, active/fallback campaign details, and today's intake counts.
+ *
+ * @param req - Request with optional `query.branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data: { summary, fleet } }`
+ * @throws {500} On database or org-service failure
  */
 export const getFleetOverview = async (req: AuthRequest, res: Response) => {
   try {
+    /** Normalized role names extracted from the authenticated user context. */
     const roles: string[] = (req.user?.roles || []).map((r: any) => typeof r === 'string' ? r : r.name);
     const isHo = isGlobalUser(req) || roles.some(r => 
       ['SUPER_ADMIN', 'HO_SALES_DIRECTOR', 'COMMERCIAL_OPS_MANAGER', 'HO_STAFF'].includes(r)
@@ -1038,6 +1177,7 @@ export const getFleetOverview = async (req: AuthRequest, res: Response) => {
       fetchOrgUsers(authHeader)
     ]);
 
+    /** Fleet terminal rows enriched with branch, city, state, and active greeter names. */
     const rows = rawFleetRows
       .map((r: any) => {
         const br = findBranchInList(branches, r.branch_id);
@@ -1058,6 +1198,7 @@ export const getFleetOverview = async (req: AuthRequest, res: Response) => {
     // Compute fleet metrics
     const totalTerminals = rows.length;
     const onlineTerminals = rows.filter((r: any) => r.connectivity_status === 'ONLINE').length;
+    /** Sum of today's greeting intake counts across all returned fleet terminals. */
     const totalIntakesToday = rows.reduce((acc: number, r: any) => acc + (Number(r.today_intakes_count) || 0), 0);
     const uniqueBranches = new Set(rows.map((r: any) => r.branch_id)).size;
 
@@ -1080,7 +1221,13 @@ export const getFleetOverview = async (req: AuthRequest, res: Response) => {
 };
 
 /**
- * Disconnect / Unpair a terminal - resets heartbeat to mark OFFLINE immediately
+ * Disconnects/unpairs a greeting terminal by backdating `last_heartbeat_at` by 1 day and
+ * clearing `active_greeter_id` so it immediately shows `OFFLINE`.
+ *
+ * @param req - Request with `params.code` (`terminal_code`)
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
  */
 export const disconnectTerminal = async (req: Request, res: Response) => {
   try {
@@ -1098,7 +1245,13 @@ export const disconnectTerminal = async (req: Request, res: Response) => {
 };
 
 /**
- * Pin or Unpin a Campaign on a Specific Terminal (or set to NULL for Auto-Playlist)
+ * Pins a specific HO campaign to a greeting terminal, or sets `active_ho_campaign_id` to
+ * `NULL` when `'AUTO_PLAYLIST'` or falsy is passed.
+ *
+ * @param req - Request with `params.id` (UUID or `terminal_code`) and `body.campaign_id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
  */
 export const pinTerminalCampaign = async (req: AuthRequest, res: Response) => {
   try {

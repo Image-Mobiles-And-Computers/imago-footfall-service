@@ -1,8 +1,35 @@
+/**
+ * @module KioskController
+ * @description Express HTTP handlers for the Digital Showroom Kiosk module: 3D catalog,
+ * SKU-to-asset suggestion, device comparison, commercial pricing, touch/dwell telemetry,
+ * associate paging, Co-Pilot mode, 1-tap POS cart transfer, WhatsApp quotations, HO fleet
+ * management, and kiosk product governance CRUD.
+ *
+ * Key Exports:
+ * - Catalog & Comparison: `getCatalog`, `suggestAssetFromSkusController`, `compareModels`, `get3DModelBySku`, `getInventoryPricing`
+ * - Telemetry & Assistance: `startSession`, `updateSession`, `logComparisonTelemetry`, `requestAssistance`
+ * - Co-Pilot & Cart Transfer: `authenticateCopilot`, `getCopilotPlaybook`, `logCopilotSession`, `transferCartToPos`, `getCartTransferToken`, `sendWhatsAppQuotation`
+ * - Fleet & Governance: `getHoCampaigns`, `getFleetOverview`, `dispatchRemoteCommand`, `recordTerminalHeartbeat`, `getAllProductsController`, `getProductBySkuController`, `createProductController`, `updateProductController`, `deleteProductController`, `getKioskCategoriesController`
+ *
+ * DB Tables / Schemas Touched:
+ * - Delegates all persistence to `KioskService`, `CopilotService`, and `CartTransferService`
+ *
+ * Service Dependencies:
+ * - `KioskService`, `CopilotService`, `CartTransferService`
+ */
 import { Request, Response } from 'express';
 import { KioskService } from './kiosk.service';
 import { CopilotService } from './copilot.service';
 import { CartTransferService } from './cart-transfer.service';
 
+/**
+ * Fetches the active 3D kiosk catalog enriched with branch vault stock and variant matrices.
+ *
+ * @param req - Express request with optional `category`, `branch_id`, and `kiosk_id` query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, count, data, branchContext, timestamp }`
+ * @throws {500} On catalog fetch failure
+ */
 export async function getCatalog(req: Request, res: Response): Promise<void> {
   try {
     const category = req.query.category as string | undefined;
@@ -21,6 +48,15 @@ export async function getCatalog(req: Request, res: Response): Promise<void> {
   }
 }
 
+/**
+ * Suggests a kiosk 3D asset identity, family key, and grouped variant matrix from canonical SKU codes.
+ *
+ * @param req - Express request with `body.skuCodes` array
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {400} When `skuCodes` is empty or missing
+ * @throws {500} On suggestion failure
+ */
 export async function suggestAssetFromSkusController(req: Request, res: Response): Promise<void> {
   try {
     const skuCodes = Array.isArray(req.body?.skuCodes) ? req.body.skuCodes : [];
@@ -35,6 +71,15 @@ export async function suggestAssetFromSkusController(req: Request, res: Response
   }
 }
 
+/**
+ * Performs a side-by-side specification comparison between two kiosk SKUs (`modelA` and `modelB`).
+ *
+ * @param req - Express request with `query.modelA` and `query.modelB`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data, timestamp }`
+ * @throws {400} When `modelA` or `modelB` is missing
+ * @throws {500} When a model is not found or comparison fails
+ */
 export async function compareModels(req: Request, res: Response): Promise<void> {
   try {
     const { modelA, modelB } = req.query;
@@ -53,10 +98,20 @@ export async function compareModels(req: Request, res: Response): Promise<void> 
   }
 }
 
+/**
+ * Fetches a single 3D kiosk catalog item by SKU.
+ *
+ * @param req - Express request with `params.sku`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When SKU is not found in the active catalog
+ * @throws {500} On catalog lookup failure
+ */
 export async function get3DModelBySku(req: Request, res: Response): Promise<void> {
   try {
     const sku = String(req.params.sku);
     const catalog = await KioskService.getCatalog();
+    /** Matched 3D kiosk catalog item for the requested SKU. */
     const item = catalog.find(m => m.sku === sku);
     if (!item) {
       res.status(404).json({ success: false, error: `3D model for SKU ${sku} not found.` });
@@ -68,9 +123,19 @@ export async function get3DModelBySku(req: Request, res: Response): Promise<void
   }
 }
 
+/**
+ * Returns commercial pricing summaries (MRP, discount, bank cashback, trade-in bonus,
+ * net takeaway price, monthly EMI, and color swatches) for all active kiosk models.
+ *
+ * @param req - Express request
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On catalog lookup failure
+ */
 export async function getInventoryPricing(req: Request, res: Response): Promise<void> {
   try {
     const catalog = await KioskService.getCatalog();
+    /** Commercial pricing summary projections for all active kiosk catalog items. */
     const pricing = catalog.map(c => ({
       sku: c.sku,
       modelName: c.modelName,
@@ -88,6 +153,15 @@ export async function getInventoryPricing(req: Request, res: Response): Promise<
   }
 }
 
+/**
+ * Starts a new interactive kiosk touch session.
+ *
+ * @param req - Express request with `body.kioskId`, `body.branchId`, and optional `walkinSessionId`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, sessionId }`
+ * @throws {400} When `kioskId` or `branchId` is missing
+ * @throws {500} On database failure
+ */
 export async function startSession(req: Request, res: Response): Promise<void> {
   try {
     const { kioskId, branchId, walkinSessionId } = req.body;
@@ -102,6 +176,14 @@ export async function startSession(req: Request, res: Response): Promise<void> {
   }
 }
 
+/**
+ * Updates an interactive kiosk session with dwell duration, phone, browsed category, or touch increments.
+ *
+ * @param req - Express request with `params.id` and session telemetry fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, message }`
+ * @throws {500} On database failure
+ */
 export async function updateSession(req: Request, res: Response): Promise<void> {
   try {
     const sessionId = String(req.params.id);
@@ -112,6 +194,14 @@ export async function updateSession(req: Request, res: Response): Promise<void> 
   }
 }
 
+/**
+ * Logs a side-by-side comparison telemetry event between two SKUs.
+ *
+ * @param req - Express request with `sessionId`, `skuA`, `skuB`, and `durationSeconds`
+ * @param res - Express response object
+ * @returns JSON `{ success: true }`
+ * @throws {500} On database failure
+ */
 export async function logComparisonTelemetry(req: Request, res: Response): Promise<void> {
   try {
     const { sessionId, skuA, skuB, durationSeconds } = req.body;
@@ -122,6 +212,15 @@ export async function logComparisonTelemetry(req: Request, res: Response): Promi
   }
 }
 
+/**
+ * Pages an on-duty floor associate for a live product demo at a kiosk.
+ *
+ * @param req - Express request with `kioskId`, `requestedSku`, and optional `sessionId`, `branchId`, `brandId`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with assigned associate and ETA
+ * @throws {400} When `kioskId` or `requestedSku` is missing
+ * @throws {500} On database failure
+ */
 export async function requestAssistance(req: Request, res: Response): Promise<void> {
   try {
     const { sessionId, kioskId, branchId, requestedSku, brandId } = req.body;
@@ -142,6 +241,15 @@ export async function requestAssistance(req: Request, res: Response): Promise<vo
   }
 }
 
+/**
+ * Authenticates a floor associate for Kiosk Co-Pilot mode using their 4-digit PIN.
+ *
+ * @param req - Express request with `body.pin` and optional `body.branchId`
+ * @param res - Express response object
+ * @returns JSON `{ success, authenticated, employee?, error? }`
+ * @throws {400} When `pin` is missing
+ * @throws {500} On authentication error
+ */
 export async function authenticateCopilot(req: Request, res: Response): Promise<void> {
   try {
     const { pin, branchId } = req.body;
@@ -156,6 +264,14 @@ export async function authenticateCopilot(req: Request, res: Response): Promise<
   }
 }
 
+/**
+ * Returns a tailored Co-Pilot sales playbook and objection cheatsheets for a buyer archetype.
+ *
+ * @param req - Express request with optional `query.archetype` and `query.category`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On playbook retrieval error
+ */
 export async function getCopilotPlaybook(req: Request, res: Response): Promise<void> {
   try {
     const archetype = String(req.query.archetype || 'VALUE_LONGEVITY');
@@ -167,6 +283,14 @@ export async function getCopilotPlaybook(req: Request, res: Response): Promise<v
   }
 }
 
+/**
+ * Logs a Co-Pilot consultation session telemetry record.
+ *
+ * @param req - Express request carrying `CopilotService.logSession` payload
+ * @param res - Express response object
+ * @returns JSON `{ success: true, sessionId }`
+ * @throws {500} On database failure
+ */
 export async function logCopilotSession(req: Request, res: Response): Promise<void> {
   try {
     const sessionId = await CopilotService.logSession(req.body);
@@ -176,6 +300,15 @@ export async function logCopilotSession(req: Request, res: Response): Promise<vo
   }
 }
 
+/**
+ * Creates a 30-minute `CART-XXXX` handoff token to transfer a configured kiosk item to POS billing.
+ *
+ * @param req - Express request with `kioskId`, `selectedSku`, `selectedColor`, `selectedStorage`, and pricing fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data: CartTransferRecord }`
+ * @throws {400} When required configuration fields are missing
+ * @throws {500} On database failure
+ */
 export async function transferCartToPos(req: Request, res: Response): Promise<void> {
   try {
     const { kioskId, branchId, selectedSku, selectedColor, selectedStorage, mrpPrice, discountAmount, bankCashbackAmount, tradeinBonusAmount, employeeId, customerPhone } = req.body;
@@ -202,6 +335,15 @@ export async function transferCartToPos(req: Request, res: Response): Promise<vo
   }
 }
 
+/**
+ * Looks up a `CART-XXXX` cart transfer token at the POS billing counter.
+ *
+ * @param req - Express request with `params.token`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When token is not found or expired
+ * @throws {500} On database failure
+ */
 export async function getCartTransferToken(req: Request, res: Response): Promise<void> {
   try {
     const token = String(req.params.token);
@@ -216,6 +358,15 @@ export async function getCartTransferToken(req: Request, res: Response): Promise
   }
 }
 
+/**
+ * Records and dispatches an omnichannel WhatsApp EMI/price quotation to the shopper's phone.
+ *
+ * @param req - Express request with `customerPhone`, `quotedSkus`, and optional EMI/finance fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, quoteId, message }`
+ * @throws {400} When `customerPhone` or `quotedSkus` is missing
+ * @throws {500} On database failure
+ */
 export async function sendWhatsAppQuotation(req: Request, res: Response): Promise<void> {
   try {
     const { sessionId, branchId, customerPhone, quotedSkus, downPaymentAmount, monthlyEmiAmount, financePartnerName } = req.body;
@@ -242,6 +393,14 @@ export async function sendWhatsAppQuotation(req: Request, res: Response): Promis
   }
 }
 
+/**
+ * Lists active Head Office (HO) kiosk promotional campaigns.
+ *
+ * @param req - Express request
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
+ */
 export async function getHoCampaigns(req: Request, res: Response): Promise<void> {
   try {
     const campaigns = await KioskService.getHoCampaigns();
@@ -251,6 +410,14 @@ export async function getHoCampaigns(req: Request, res: Response): Promise<void>
   }
 }
 
+/**
+ * Lists all kiosk terminals with live heartbeat status for HO fleet management.
+ *
+ * @param req - Express request with optional `query.branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, count, data }`
+ * @throws {500} On database failure
+ */
 export async function getFleetOverview(req: Request, res: Response): Promise<void> {
   try {
     const branchId = req.query.branch_id as string | undefined;
@@ -261,6 +428,15 @@ export async function getFleetOverview(req: Request, res: Response): Promise<voi
   }
 }
 
+/**
+ * Queues a remote fleet command for a specific kiosk terminal.
+ *
+ * @param req - Express request with `body.kioskId`, `body.commandType`, and optional `body.payload`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, commandId, message }`
+ * @throws {400} When `kioskId` or `commandType` is missing
+ * @throws {500} On database failure
+ */
 export async function dispatchRemoteCommand(req: Request, res: Response): Promise<void> {
   try {
     const { kioskId, commandType, payload } = req.body;
@@ -275,6 +451,14 @@ export async function dispatchRemoteCommand(req: Request, res: Response): Promis
   }
 }
 
+/**
+ * Records a kiosk terminal heartbeat and updates its `last_heartbeat_at` and IP address.
+ *
+ * @param req - Express request with `params.code` (or `body.kioskCode`)
+ * @param res - Express response object
+ * @returns JSON `{ success: true, timestamp }`
+ * @throws {500} On database failure
+ */
 export async function recordTerminalHeartbeat(req: Request, res: Response): Promise<void> {
   try {
     const kioskCode = String(req.params.code || req.body.kioskCode);
@@ -288,6 +472,15 @@ export async function recordTerminalHeartbeat(req: Request, res: Response): Prom
 
 // ── Product Master & Specs Governance CRUD Controllers ─────────
 
+/**
+ * Lists all kiosk products for governance/admin management with optional category, brand, search,
+ * inactive inclusion, and branch stock enrichment.
+ *
+ * @param req - Express request with filter query parameters
+ * @param res - Express response object
+ * @returns JSON `{ success: true, count, data, timestamp }`
+ * @throws {500} On database failure
+ */
 export async function getAllProductsController(req: Request, res: Response): Promise<void> {
   try {
     const category = req.query.category as string | undefined;
@@ -308,6 +501,15 @@ export async function getAllProductsController(req: Request, res: Response): Pro
   }
 }
 
+/**
+ * Fetches a single kiosk product and its technical specs by SKU.
+ *
+ * @param req - Express request with `params.sku`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When product is not found
+ * @throws {500} On database failure
+ */
 export async function getProductBySkuController(req: Request, res: Response): Promise<void> {
   try {
     const sku = String(req.params.sku);
@@ -322,6 +524,15 @@ export async function getProductBySkuController(req: Request, res: Response): Pr
   }
 }
 
+/**
+ * Creates a new kiosk 3D asset and technical spec record linked to canonical SKU Master codes.
+ *
+ * @param req - Express request with `modelName`, `sku`/`linkedSkuCodes`, pricing, and specs
+ * @param res - Express response object
+ * @returns HTTP 201 with created `ProductCatalogItem`
+ * @throws {400} When `modelName` is missing
+ * @throws {500} On validation or database failure
+ */
 export async function createProductController(req: Request, res: Response): Promise<void> {
   try {
     if (!req.body.modelName && !req.body.model_name) {
@@ -339,6 +550,14 @@ export async function createProductController(req: Request, res: Response): Prom
   }
 }
 
+/**
+ * Updates an existing kiosk 3D asset, technical specs, and SKU links by SKU.
+ *
+ * @param req - Express request with `params.sku` and updatable fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, message, data }`
+ * @throws {500} When product is not found or database update fails
+ */
 export async function updateProductController(req: Request, res: Response): Promise<void> {
   try {
     const sku = String(req.params.sku);
@@ -353,6 +572,15 @@ export async function updateProductController(req: Request, res: Response): Prom
   }
 }
 
+/**
+ * Soft-deactivates or permanently deletes a kiosk product by SKU.
+ *
+ * @param req - Express request with `params.sku` and optional `query.hardDelete`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {404} When product is not found or already deactivated
+ * @throws {500} On database failure
+ */
 export async function deleteProductController(req: Request, res: Response): Promise<void> {
   try {
     const sku = String(req.params.sku);
@@ -371,6 +599,14 @@ export async function deleteProductController(req: Request, res: Response): Prom
   }
 }
 
+/**
+ * Lists active retail categories authorized for display on showroom kiosks.
+ *
+ * @param req - Express request
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
+ */
 export async function getKioskCategoriesController(req: Request, res: Response): Promise<void> {
   try {
     const categories = await KioskService.getKioskCategories();

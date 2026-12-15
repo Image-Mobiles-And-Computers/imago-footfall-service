@@ -1,3 +1,21 @@
+/**
+ * @module ComparisonEngine
+ * @description Pure side-by-side hardware specification comparison engine for showroom kiosks.
+ * Computes percentage differentials, dimension winners, and executive buyer-fit verdicts
+ * across display, camera, performance, battery, and chassis/ergonomics.
+ *
+ * Key Exports:
+ * - `SpecData` interface
+ * - `ComparisonResult` interface
+ * - `ComparisonEngine` class (`computeDifferentials`)
+ *
+ * DB Tables / Schemas Touched:
+ * - None (pure in-memory computation)
+ *
+ * Service Dependencies:
+ * - None
+ */
+/** Technical specification record for a single device SKU. */
 export interface SpecData {
   sku: string;
   category: string;
@@ -30,6 +48,7 @@ export interface SpecData {
   stylus_supported: boolean | number;
 }
 
+/** Structured 5-dimension comparison result with per-dimension winners and executive verdict. */
 export interface ComparisonResult {
   skus: string[];
   dimensions: {
@@ -66,7 +85,15 @@ export interface ComparisonResult {
   };
 }
 
+/** Pure computation engine for side-by-side kiosk device comparisons. */
 export class ComparisonEngine {
+  /**
+   * Computes side-by-side hardware differentials and category winners between two device models.
+   *
+   * @param modelA - Technical specs for the first SKU
+   * @param modelB - Technical specs for the second SKU
+   * @returns `ComparisonResult` across display, camera, performance, battery, chassis, and executive verdict
+   */
   public static computeDifferentials(modelA: SpecData, modelB: SpecData): ComparisonResult {
     const skuA = modelA.sku;
     const skuB = modelB.sku;
@@ -112,6 +139,12 @@ export class ComparisonEngine {
       : `${skuB} leads with ProRes Log 4K@120fps video mastering`;
 
     // Format Camera Features
+    /**
+     * Normalizes raw camera features into a string array from an array or JSON-encoded string.
+     *
+     * @param f - Raw camera features value from the catalog record
+     * @returns Parsed array of camera feature labels
+     */
     const parseCamFeatures = (f: any) => {
       if (Array.isArray(f)) return f;
       if (typeof f === 'string') {

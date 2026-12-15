@@ -1,7 +1,24 @@
+/**
+ * @module CopilotService
+ * @description Powers the Kiosk Salesperson Co-Pilot mode: 4-digit associate PIN authentication
+ * against HR employee records, customer-archetype sales playbooks & objection-handling
+ * cheatsheets, and co-pilot consultation telemetry logging.
+ *
+ * Key Exports:
+ * - `CopilotPlaybook` interface
+ * - `CopilotService` class (`authenticateAssociate`, `getArchetypePlaybook`, `logSession`)
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_kiosk_copilot_sessions`
+ *
+ * Service Dependencies:
+ * - `fetchHrEmployees`, `fetchHrBrands`, `fetchOrgUsers`, `findUserInList` from `serviceClients`
+ */
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { fetchHrEmployees, fetchHrBrands, fetchOrgUsers, findUserInList } from '../../utils/serviceClients';
 
+/** Tailored sales pitch, elevated specs, and objection-rebuttal cheatsheets for a buyer archetype. */
 export interface CopilotPlaybook {
   archetype: string;
   archetypeTitle: string;
@@ -16,9 +33,15 @@ export interface CopilotPlaybook {
   }>;
 }
 
+/** Service for associate co-pilot authentication, playbooks, and session telemetry. */
 export class CopilotService {
   /**
-   * Validate associate 4-digit PIN against HR employees database
+   * Validates an associate's 4-digit PIN against the HR employees roster (with demo PIN
+   * fallback resilience) and returns their profile and brand specialization.
+   *
+   * @param pin - 4-digit associate PIN or employee code fragment
+   * @param branchId - Optional branch context
+   * @returns Authentication result with `employee` details when valid
    */
   public static async authenticateAssociate(pin: string, branchId?: string): Promise<{
     authenticated: boolean;
@@ -41,6 +64,7 @@ export class CopilotService {
       const brandMap = new Map(brands.map((b: any) => [b.id, b.brand_name || b.name]));
       const pinUpper = String(pin || '').toUpperCase();
       const isDemoPin = ['1234', '4006', '9999'].includes(pin);
+      /** Matched HR employee record for the supplied PIN or employee code. */
       const emp = employees.find((e: any) =>
         isDemoPin ||
         String(e.employee_code || '').toUpperCase().includes(pinUpper) ||
@@ -96,7 +120,13 @@ export class CopilotService {
   }
 
   /**
-   * Get tailored playbooks and objection handling for a customer archetype
+   * Returns tailored sales playbooks, elevated specs, and objection-handling cheatsheets
+   * for a given customer archetype (`CREATOR_VLOGGER`, `POWER_GAMER`, `EXECUTIVE_PRODUCTIVITY`,
+   * or `VALUE_LONGEVITY`).
+   *
+   * @param archetype - Customer persona key
+   * @param category - Product category (defaults to `'Smartphones'`)
+   * @returns `CopilotPlaybook` for the requested archetype
    */
   public static getArchetypePlaybook(archetype: string, category: string = 'Smartphones'): CopilotPlaybook {
     switch (archetype) {
@@ -216,7 +246,10 @@ export class CopilotService {
   }
 
   /**
-   * Log salesperson co-pilot session telemetry
+   * Logs a salesperson co-pilot consultation session into `retail_kiosk_copilot_sessions`.
+   *
+   * @param payload - Kiosk, branch, employee, archetype, compared SKUs, and consultation outcome
+   * @returns Newly generated co-pilot session UUID
    */
   public static async logSession(payload: {
     kioskId: string;

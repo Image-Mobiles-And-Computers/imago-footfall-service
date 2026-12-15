@@ -1,6 +1,24 @@
+/**
+ * @module CartTransferService
+ * @description Manages 1-tap kiosk-to-POS cart handoff tokens (`CART-XXXX`) with a 30-minute
+ * hold TTL, effective takeaway price calculation, and demo IMEI reservation for showroom
+ * billing counters.
+ *
+ * Key Exports:
+ * - `CartTransferPayload` interface
+ * - `CartTransferRecord` interface
+ * - `CartTransferService` class (`createCartTransfer`, `getTransferByToken`, `updateStatus`)
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_kiosk_cart_transfers`
+ *
+ * Service Dependencies:
+ * - `pool` MySQL connection pool
+ */
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 
+/** Input payload for creating a kiosk-to-POS cart transfer token. */
 export interface CartTransferPayload {
   kioskId: string;
   branchId: string;
@@ -15,6 +33,7 @@ export interface CartTransferPayload {
   tradeinBonusAmount?: number;
 }
 
+/** Persisted cart transfer record returned to the kiosk and POS billing counter. */
 export interface CartTransferRecord {
   id: string;
   transferToken: string;
@@ -36,9 +55,13 @@ export interface CartTransferRecord {
   expiresAt: string;
 }
 
+/** Service for creating, retrieving, and updating kiosk-to-POS cart handoff tokens. */
 export class CartTransferService {
   /**
-   * Generate random transfer token formatted as 'CART-XXXX'
+   * Generates a random 4-character alphanumeric transfer token formatted as `CART-XXXX`
+   * (excluding visually ambiguous characters `0`, `1`, `I`, `O`).
+   *
+   * @returns Formatted transfer token string
    */
   private static generateToken(): string {
     const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -50,7 +73,11 @@ export class CartTransferService {
   }
 
   /**
-   * Create a direct cart handoff token with 30-minute hold for POS billing counter
+   * Creates a direct cart handoff token with a 30-minute hold for the POS billing counter,
+   * clamping `effectivePrice` to `>= 0` after discount, bank cashback, and trade-in bonus.
+   *
+   * @param payload - Selected SKU, variant, pricing deductions, and kiosk/customer context
+   * @returns Newly created `CartTransferRecord`
    */
   public static async createCartTransfer(payload: CartTransferPayload): Promise<CartTransferRecord> {
     const id = uuidv4();
@@ -116,7 +143,10 @@ export class CartTransferService {
   }
 
   /**
-   * Look up transfer token at the POS billing counter
+   * Looks up a cart transfer record by its `CART-XXXX` token at the POS billing counter.
+   *
+   * @param token - Transfer token string
+   * @returns `CartTransferRecord` if found, otherwise `null`
    */
   public static async getTransferByToken(token: string): Promise<CartTransferRecord | null> {
     const [rows]: any = await pool.query(`
@@ -155,7 +185,11 @@ export class CartTransferService {
   }
 
   /**
-   * Update status (e.g. BILLED_PAID when cashier scans token)
+   * Updates the status of a cart transfer token (e.g. `BILLED_PAID` when cashier scans token).
+   *
+   * @param token - Transfer token string
+   * @param status - Target status string
+   * @returns `true` if a row was updated, `false` otherwise
    */
   public static async updateStatus(token: string, status: string): Promise<boolean> {
     const [result]: any = await pool.query(`

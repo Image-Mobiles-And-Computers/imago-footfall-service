@@ -1,6 +1,24 @@
+/**
+ * @module QueueService
+ * @description Manages peak-hour virtual queue tokens for showroom walk-ins: sequential daily
+ * token issuance per branch/prefix, live waiting/called token retrieval, and token lifecycle
+ * transitions (`WAITING` -> `CALLED` -> `ENGAGED` | `CANCELLED` | `NO_SHOW`).
+ *
+ * Key Exports:
+ * - `IssueTokenParams` interface
+ * - `QueueTokenRecord` interface
+ * - `QueueService` class (`issueToken`, `getActiveTokens`, `callToken`, `updateTokenStatus`)
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_queue_tokens`, `retail_brand_master`, `retail_category_master`
+ *
+ * Service Dependencies:
+ * - `pool` MySQL connection pool
+ */
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 
+/** Input parameters for issuing a new virtual queue token. */
 export interface IssueTokenParams {
   branch_id: string;
   customer_phone: string;
@@ -10,6 +28,7 @@ export interface IssueTokenParams {
   prefix?: string;
 }
 
+/** Persisted virtual queue token record with computed wait time and SMS text. */
 export interface QueueTokenRecord {
   id: string;
   branch_id: string;
@@ -27,9 +46,14 @@ export interface QueueTokenRecord {
   sms_message: string;
 }
 
+/** Service for issuing and advancing showroom virtual queue tokens. */
 export class QueueService {
   /**
-   * Issues a new virtual queue token and formats the customer SMS message
+   * Issues a new virtual queue token for the current day (`<prefix>-NNN`), computes the
+   * customer's position in line, and formats the confirmation SMS message.
+   *
+   * @param params - Token issuance parameters (`branch_id`, `customer_phone`, `category_id`, optional `prefix`)
+   * @returns Newly created `QueueTokenRecord`
    */
   public static async issueToken(params: IssueTokenParams): Promise<QueueTokenRecord> {
     const connection = await pool.getConnection();
@@ -108,7 +132,11 @@ export class QueueService {
   }
 
   /**
-   * Retrieves active tokens (WAITING and CALLED) for a showroom branch
+   * Retrieves today's active tokens (`WAITING` and `CALLED`) for a showroom branch,
+   * prioritizing `CALLED` tokens first and then FIFO by `created_at`.
+   *
+   * @param branchId - Showroom branch UUID
+   * @returns Array of active `QueueTokenRecord` items with elapsed `wait_time_minutes`
    */
   public static async getActiveTokens(branchId: string): Promise<QueueTokenRecord[]> {
     const connection = await pool.getConnection();
@@ -141,7 +169,11 @@ export class QueueService {
   }
 
   /**
-   * Calls the next customer in the queue
+   * Marks a queue token as `CALLED`, recording `called_at` and the calling `employeeId`.
+   *
+   * @param tokenId - Queue token UUID
+   * @param employeeId - Calling staff member's ID
+   * @returns Updated `retail_queue_tokens` row
    */
   public static async callToken(tokenId: string, employeeId: string): Promise<any> {
     const connection = await pool.getConnection();
@@ -163,7 +195,12 @@ export class QueueService {
   }
 
   /**
-   * Completes or cancels a queue token
+   * Transitions a queue token to `ENGAGED`, `CANCELLED`, or `NO_SHOW`, setting `served_at`
+   * when transitioning to `ENGAGED`.
+   *
+   * @param tokenId - Queue token UUID
+   * @param status - Target terminal/active status
+   * @returns Updated `retail_queue_tokens` row
    */
   public static async updateTokenStatus(tokenId: string, status: 'ENGAGED' | 'CANCELLED' | 'NO_SHOW'): Promise<any> {
     const connection = await pool.getConnection();

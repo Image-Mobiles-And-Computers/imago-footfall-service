@@ -1,7 +1,36 @@
+/**
+ * @module database/migrate
+ * @description
+ * Ordered SQL migration runner for `imago_footfall_db`.
+ *
+ * Reads `.sql` files from `src/database/migrations` in lexicographical order,
+ * executes each unapplied migration inside a MySQL transaction, and records
+ * applied filenames in `schema_migrations`. Can be imported by `server.ts` on
+ * startup or executed directly as a CLI script (`ts-node src/database/migrate.ts`).
+ *
+ * Key exports:
+ * - `runMigrations`: Executes pending `.sql` migrations idempotently.
+ *
+ * Database tables touched:
+ * - `imago_footfall_db.schema_migrations` (created if absent)
+ * - All tables defined in `src/database/migrations/*.sql`
+ *
+ * Service dependencies: None (uses local MySQL `pool`).
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import { pool } from '../config/db';
 
+/**
+ * Discovers and applies any pending `.sql` migrations in `src/database/migrations`.
+ *
+ * Each migration runs inside its own transaction; duplicate-column (`ER_DUP_FIELDNAME`)
+ * and existing-table (`ER_TABLE_EXISTS_ERROR`) errors are treated as already-applied
+ * so re-runs against pre-seeded schemas succeed cleanly.
+ *
+ * @returns Promise that resolves once all pending migrations are applied.
+ * @throws Re-throws filesystem or unexpected SQL errors after rolling back the active migration.
+ */
 export async function runMigrations(): Promise<void> {
   const connection = await pool.getConnection();
 
@@ -42,6 +71,7 @@ export async function runMigrations(): Promise<void> {
         try {
           // Strip comments and split by semicolon at line end
           const cleanedSql = sql.replace(/--.*$/gm, '');
+          /** SQL statements extracted from the migration file after stripping comments and splitting by semicolon. */
           const statements = cleanedSql
             .split(/;\s*$/m)
             .map(s => s.trim())
@@ -60,6 +90,7 @@ export async function runMigrations(): Promise<void> {
           console.log(`[Footfall Migration] ✅ Successfully applied: ${file}`);
           count++;
         } catch (err: any) {
+          // Idempotency guard: if column/table already exists, record migration as applied
           if (err && (err.code === 'ER_DUP_FIELDNAME' || err.code === 'ER_TABLE_EXISTS_ERROR')) {
             console.log(`[Footfall Migration] ⚠️ Schema already up-to-date for ${file}, marking as applied.`);
             await connection.query(

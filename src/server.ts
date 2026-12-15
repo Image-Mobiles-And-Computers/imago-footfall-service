@@ -1,3 +1,24 @@
+/**
+ * @module server
+ * @description
+ * Express application entrypoint for `imago-footfall-service` (port 4006).
+ *
+ * Mounts all footfall, catalog, walk-in, POS webhook, analytics, greeting concierge,
+ * kiosk, and Head Office Commercial Sales Command routes; runs idempotent startup
+ * migrations, walk-in schema enhancements, and catalog/color parity reconciliation;
+ * and subscribes to Redis event-bus topics for kiosk cache invalidation.
+ *
+ * Key exports:
+ * - `default`: Configured Express application instance (`app`).
+ *
+ * Database schemas touched:
+ * - `imago_footfall_db` (via `pool`, `runMigrations`, `ensureWalkinEnhancements`,
+ *   and `reconcileCatalogColorsAndParity`).
+ *
+ * Service dependencies:
+ * - `@image-mobiles-and-computers/event-bus` for cross-service cache invalidation
+ *   on catalog, inventory, POS, and transfer events.
+ */
 import express, { Request, Response } from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -22,7 +43,14 @@ const PORT = process.env.PORT || 4006;
 app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
 app.use(express.json());
 
-// Health Check probes
+/**
+ * Liveness and database-readiness probe endpoint.
+ *
+ * @route GET /health
+ * @param req - Express `Request`.
+ * @param res - Express `Response` returning service uptime, RSS memory, and DB status.
+ * @returns `200` with `{ status: 'UP', ... }` when healthy, or `503` with `{ status: 'DOWN', ... }` if MySQL is unreachable.
+ */
 app.get('/health', async (req: Request, res: Response) => {
   try {
     const [rows]: any = await pool.query('SELECT 1 as healthy');
@@ -61,12 +89,17 @@ app.use('/api/footfall/sales', salesRoutes);
 app.use('/api/sales', salesRoutes);
 app.use('/api/ho/sales', salesRoutes);
 
-
+/**
+ * Starts the HTTP server and executes non-blocking startup initialization:
+ * DB connectivity check, schema migrations, walk-in enhancements, kiosk color
+ * parity reconciliation, and event-bus cache invalidation subscriptions.
+ */
 const server = app.listen(PORT, async () => {
   console.log(`=======================================================`);
   console.log(`🛍️  IMAGO Footfall & Conversion Service Active on Port ${PORT}`);
   console.log(`📡 Database: imago_footfall_db`);
   console.log(`=======================================================`);
+  // Verify DB connectivity before running startup DDL/reconciliation tasks
   await testConnection();
   await runMigrations().catch((err) => console.warn('[Footfall Migration Warning]', err?.message || err));
   await ensureWalkinEnhancements();
@@ -75,6 +108,7 @@ const server = app.listen(PORT, async () => {
     const { getEventBus } = require('@image-mobiles-and-computers/event-bus');
     const bus = getEventBus();
     if (typeof bus?.subscribe === 'function') {
+      // Invalidate kiosk in-memory caches whenever upstream catalog, stock, or POS sales mutate
       const invalidationTopics = [
         'CATALOG_SKU_CREATED',
         'CATALOG_SKU_UPDATED',

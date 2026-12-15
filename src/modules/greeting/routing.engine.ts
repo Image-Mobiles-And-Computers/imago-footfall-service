@@ -1,6 +1,26 @@
+/**
+ * @module RoutingEngine
+ * @description Priority-weighted staff dispatch engine for showroom walk-ins. Evaluates
+ * live floor presence and active HO campaigns to route shoppers to service technicians,
+ * dedicated brand promoters, category specialists, or round-robin floor associates (with
+ * virtual queue token fallback when all staff are engaged).
+ *
+ * Key Exports:
+ * - `RoutingRequest` interface
+ * - `RoutingAlternative` interface
+ * - `RoutingRecommendation` interface
+ * - `RoutingEngine` class (`evaluateRouting`)
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_greeting_ho_campaigns`
+ *
+ * Service Dependencies:
+ * - `PresenceService` for live branch floor staff availability
+ */
 import { PresenceService, FloorStaffStatus } from './presence.service';
 import { pool } from '../../config/db';
 
+/** Input context for evaluating walk-in associate routing. */
 export interface RoutingRequest {
   branch_id: string;
   category_id?: string;
@@ -11,6 +31,7 @@ export interface RoutingRequest {
   is_service_inquiry?: boolean;
 }
 
+/** Backup/alternative associate candidate returned alongside the primary recommendation. */
 export interface RoutingAlternative {
   employee_id: string;
   full_name: string;
@@ -21,6 +42,7 @@ export interface RoutingAlternative {
   reason: string;
 }
 
+/** Routing recommendation payload consumed by the Greeter Console. */
 export interface RoutingRecommendation {
   recommended_employee_id: string | null;
   recommended_employee_name: string | null;
@@ -37,13 +59,22 @@ export interface RoutingRecommendation {
   available_alternatives: RoutingAlternative[];
 }
 
+/** Priority-weighted walk-in routing engine. */
 export class RoutingEngine {
   /**
-   * Evaluates the priority-weighted routing decision tree for an incoming walk-in shopper
+   * Evaluates the priority-weighted routing decision tree for an incoming walk-in shopper:
+   * 1. Service/repair inquiries -> Repair Technician (`SERVICE_ONLY`).
+   * 2. Specific brand requested -> Available Brand Promoter (`DIRECT_PROMOTER`), or general rep + queue token if promoter is busy.
+   * 3. Category-focused round-robin (Laptop/Audio) -> Available floor associate, or queue token recommendation if floor is full.
+   *
+   * @param request - Shopper intent and branch context
+   * @returns `RoutingRecommendation` with primary assignee, confidence score, wait estimate, and alternatives
    */
   public static async evaluateRouting(request: RoutingRequest): Promise<RoutingRecommendation> {
     const presence = await PresenceService.getBranchFloorPresence(request.branch_id);
+    /** Staff members currently available for immediate walk-in assignment. */
     const availableStaff = presence.staff.filter(s => s.current_status === 'AVAILABLE');
+    /** Staff members currently engaged with another shopper. */
     const engagedStaff = presence.staff.filter(s => s.current_status === 'ENGAGED');
 
     // 1. Check for Active HO Campaigns for this branch
@@ -108,11 +139,13 @@ export class RoutingEngine {
     
     if (effectiveBrandName && effectiveBrandName !== 'general') {
       // Look for Brand Promoter for this brand
+      /** Brand promoters on the branch roster matching the requested brand name. */
       const matchingPromoters = presence.staff.filter(s => 
         s.employment_type === 'BRAND_PROMOTER' &&
         s.brand_name?.toLowerCase().includes(effectiveBrandName)
       );
 
+      /** First matching brand promoter who is currently available. */
       const availablePromoter = matchingPromoters.find(s => s.current_status === 'AVAILABLE');
 
       if (availablePromoter) {
@@ -144,6 +177,7 @@ export class RoutingEngine {
       }
 
       // Promoter is on shift but ENGAGED with another customer
+      /** Matching brand promoter who is currently engaged with another shopper. */
       const busyPromoter = matchingPromoters.find(s => s.current_status === 'ENGAGED');
       if (busyPromoter) {
         const estWait = Math.max(3, 15 - (busyPromoter.elapsed_minutes || 0));
@@ -183,13 +217,15 @@ export class RoutingEngine {
     const catCode = (request.category_code || '').toLowerCase();
     
     if (catCode.includes('laptop') || catCode.includes('computing')) {
-      const laptopReps = availableStaff.filter(s => 
+      /** Available associates specialized in laptop or computing zones/designations. */
+      const laptopReps = availableStaff.filter(s =>  
         s.floor_zone?.toLowerCase().includes('laptop') ||
         s.designation.toLowerCase().includes('laptop')
       );
       if (laptopReps.length > 0) categoryFocused = laptopReps;
     } else if (catCode.includes('audio') || catCode.includes('wearable')) {
-      const audioReps = availableStaff.filter(s => 
+      /** Available associates stationed in audio or wearable floor zones. */
+      const audioReps = availableStaff.filter(s =>  
         s.floor_zone?.toLowerCase().includes('audio')
       );
       if (audioReps.length > 0) categoryFocused = audioReps;

@@ -1,3 +1,25 @@
+/**
+ * @module WalkinController
+ * @description Manages the full lifecycle of showroom walk-in sessions: registration with VIP
+ * roster detection/auto-enrollment, active floor board retrieval, associate assignment/acceptance/
+ * unassignment/rejection, target POS SKU tagging, checkout initiation, lost-opportunity logging,
+ * paginated history, and fast 10-digit mobile customer lookup for POS auto-population.
+ *
+ * Key Exports:
+ * - `createWalkIn`, `getActiveWalkIns`, `getAllWalkIns`
+ * - `reassignWalkIn`, `acceptWalkIn`, `unassignWalkIn`, `rejectWalkIn`
+ * - `updateWalkInSku`, `markCheckoutInitiated`, `logLostOpportunity`
+ * - `manualLinkConversion`, `lookupCustomer`
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_walkin_sessions`, `retail_session_timeline`, `retail_lost_opportunities`,
+ *   `retail_conversions`, `retail_reason_taxonomies`, `retail_product_master`,
+ *   `ho_price_exception_requests`
+ *
+ * Service Dependencies:
+ * - `resolveBranchScope`, `isGlobalUser` for RBAC branch isolation
+ * - `fetchNplVipClients`, `fetchPosTransactions`, `emitDomainEvent`, `extractAuthHeader`
+ */
 import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
@@ -11,10 +33,28 @@ import {
   emitDomainEvent
 } from '../../utils/serviceClients';
 
+/**
+ * Strips non-digit characters and returns the trailing 10 digits of a phone number
+ * for consistent cross-service matching.
+ *
+ * @param phone - Raw phone string (may include `+91`, spaces, or dashes)
+ * @returns Normalized 10-digit string (or shorter if input has fewer than 10 digits)
+ */
 function normalizePhone10(phone?: string | null): string {
   return String(phone || '').replace(/\D/g, '').slice(-10);
 }
 
+/**
+ * Registers a new showroom walk-in session, generates a daily sequential `WIN-YYYYMMDD-NNN`
+ * session number, checks NPL VIP roster status (auto-enrolling new customers via domain event),
+ * and records the initial transition in `retail_session_timeline`.
+ *
+ * @param req - Authenticated request with `branch_id`, optional customer details, category, SKU, and assigned associate
+ * @param res - Express response object
+ * @returns HTTP 201 with the newly created `retail_walkin_sessions` row
+ * @throws {400} When `branch_id` cannot be resolved
+ * @throws {500} On database transaction failure
+ */
 export const createWalkIn = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -143,6 +183,16 @@ export const createWalkIn = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Lists all active floor walk-in sessions (`ENTERED`, `ENGAGED`, `PENDING_SALES_COMMAND`,
+ * `CHECKOUT_INITIATED`) for the scoped branch, computing live dwell/stage timers, 5-minute
+ * unassisted alerts, latest HO price-exception ticket status, and VIP tier enrichment.
+ *
+ * @param req - Authenticated request with optional `branch_id` query param
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` of active walk-in sessions
+ * @throws {500} On database or VIP-service failure
+ */
 export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
   try {
     const { branch_id } = req.query;
@@ -209,6 +259,7 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
       const p10 = normalizePhone10(v.customer_phone);
       if (p10) vipByPhone.set(p10, v);
     }
+    /** Active walk-in session rows enriched with VIP tier and loyalty metadata. */
     const rows = rawRows.map((r: any) => {
       const vip = r.customer_phone ? vipByPhone.get(normalizePhone10(r.customer_phone)) : null;
       return {
@@ -224,6 +275,18 @@ export const getActiveWalkIns = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Assigns or reassigns a sales associate to a walk-in session, transitioning `ENTERED` sessions
+ * to `ENGAGED`, clearing prior acceptance/rejection flags, and logging the timeline event.
+ *
+ * @param req - Authenticated request with `params.id` and `body.assigned_employee_id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {400} When `assigned_employee_id` is missing
+ * @throws {403} When a non-global user targets another branch's session
+ * @throws {404} When the session is not found
+ * @throws {500} On database transaction failure
+ */
 export const reassignWalkIn = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -282,6 +345,18 @@ export const reassignWalkIn = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Records a sales associate's acceptance of an assigned walk-in session, setting `accepted_at`,
+ * transitioning `ENTERED` -> `ENGAGED` if needed, and appending a timeline entry.
+ *
+ * @param req - Authenticated request with `params.id` and optional `body.accepted_by_employee_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with updated session
+ * @throws {400} When no sales associate is currently assigned
+ * @throws {403} When a non-global user targets another branch's session
+ * @throws {404} When the session is not found
+ * @throws {500} On database transaction failure
+ */
 export const acceptWalkIn = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -340,6 +415,17 @@ export const acceptWalkIn = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Removes the current sales associate assignment from a walk-in session and returns non-terminal
+ * sessions to the `ENTERED` waiting queue.
+ *
+ * @param req - Authenticated request with `params.id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with updated session
+ * @throws {403} When a non-global user targets another branch's session
+ * @throws {404} When the session is not found
+ * @throws {500} On database transaction failure
+ */
 export const unassignWalkIn = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -390,6 +476,18 @@ export const unassignWalkIn = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Records an associate's rejection of an assigned walk-in session with a reason, clears the
+ * assignment, returns non-terminal sessions to `ENTERED`, and logs the rejection in the timeline.
+ *
+ * @param req - Authenticated request with `params.id` and optional `body.reason`, `body.rejected_by_employee_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with updated session
+ * @throws {400} When no associate is assigned to the session
+ * @throws {403} When a non-global user targets another branch's session
+ * @throws {404} When the session is not found
+ * @throws {500} On database transaction failure
+ */
 export const rejectWalkIn = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -451,6 +549,17 @@ export const rejectWalkIn = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Tags or clears the target POS SKU (`requested_sku_code`, `requested_product_name`) on an active
+ * walk-in session so the POS billing counter can auto-pick the intended item.
+ *
+ * @param req - Authenticated request with `params.id` and `body.sku_code` / `body.product_name`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with updated session
+ * @throws {403} When a non-global user targets another branch's session
+ * @throws {404} When the session is not found
+ * @throws {500} On database transaction failure
+ */
 export const updateWalkInSku = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -505,6 +614,16 @@ export const updateWalkInSku = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Transitions a non-terminal walk-in session to `CHECKOUT_INITIATED` when the customer is
+ * escorted to the POS billing counter, recording `checkout_initiated_at` and a timeline entry.
+ *
+ * @param req - Authenticated request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {404} When the session is not found
+ * @throws {500} On database transaction failure
+ */
 export const markCheckoutInitiated = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -544,6 +663,19 @@ export const markCheckoutInitiated = async (req: AuthRequest, res: Response) => 
   }
 };
 
+/**
+ * Marks a walk-in session as `LOST`, computes `dwell_duration_seconds`, and inserts a structured
+ * record into `retail_lost_opportunities` (resolving `brand_id` from `retail_product_master`
+ * when omitted) plus a timeline entry.
+ *
+ * @param req - Authenticated request with `params.id` and `body.taxonomy_id` plus optional SKU/price/competitor details
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {400} When `taxonomy_id` is missing
+ * @throws {403} When a non-global user targets another branch's session
+ * @throws {404} When the session is not found
+ * @throws {500} On database transaction failure
+ */
 export const logLostOpportunity = async (req: AuthRequest, res: Response) => {
   const connection = await pool.getConnection();
   try {
@@ -637,6 +769,14 @@ export const logLostOpportunity = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Retired manual conversion endpoint. Always returns HTTP 410 Gone because conversions must flow
+ * through POS checkout so SKU, Serial/IMEI, and inventory stock remain synchronized.
+ *
+ * @param _req - Unused authenticated request
+ * @param res - Express response object
+ * @returns HTTP 410 JSON error payload
+ */
 export const manualLinkConversion = async (_req: AuthRequest, res: Response) => {
   return res.status(410).json({
     success: false,
@@ -645,6 +785,16 @@ export const manualLinkConversion = async (_req: AuthRequest, res: Response) => 
   });
 };
 
+/**
+ * Returns paginated walk-in session history with conversion, lost-reason, HO price-exception,
+ * VIP tier, and POS transaction linkage. Supports filtering by `branch_id`, `status`,
+ * `start_date`, `end_date`, and free-text `search`.
+ *
+ * @param req - Authenticated request with pagination and filter query parameters
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data, total, limit, offset }`
+ * @throws {500} On database or external service failure
+ */
 export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
   try {
     const { branch_id, status, search, limit = '20', offset = '0', start_date, end_date } = req.query;
@@ -751,6 +901,7 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
       if (pt.transaction_id) posById.set(String(pt.transaction_id), pt);
     }
 
+    /** Paginated walk-in session rows enriched with POS invoice linkage and VIP metadata. */
     const rows = rawRows.map((r: any) => {
       const vip = r.customer_phone ? vipByPhone.get(normalizePhone10(r.customer_phone)) : null;
       const pt = (r.invoice_number && posByInvoice.get(String(r.invoice_number))) ||
@@ -822,7 +973,14 @@ export const getAllWalkIns = async (req: AuthRequest, res: Response) => {
 
 /**
  * GET /api/footfall/customers/lookup
- * Fast lookup for POS auto-population by 10-digit mobile number
+ * Fast lookup for POS auto-population by 10-digit mobile number. Combines any active walk-in
+ * session, NPL VIP client profile, and historical visit counts.
+ *
+ * @param req - Authenticated request with `query.phone` and optional `query.branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, found, data? }`
+ * @throws {400} When `phone` has fewer than 10 digits
+ * @throws {500} On database failure
  */
 export const lookupCustomer = async (req: AuthRequest, res: Response) => {
   try {

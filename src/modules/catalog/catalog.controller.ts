@@ -1,3 +1,30 @@
+/**
+ * @module CatalogController
+ * @description CRUD controller for the Retail Master Catalog: brands (with non-blocking Finance
+ * OEM party sync), categories, lost-opportunity reason taxonomies, products/SKUs (with Redis
+ * EventBus `catalog.sku.upserted` / `catalog.sku.deleted` SSOT publishing and stock-threshold
+ * invariants), add-on warranty plans, hardware faults, OEM showroom bays, and master seed reset.
+ *
+ * Key Exports:
+ * - Brand CRUD: `getBrands`, `getBrandById`, `createBrand`, `updateBrand`, `deleteBrand`
+ * - Category CRUD: `getCategories`, `createCategory`, `updateCategory`, `deleteCategory`
+ * - Taxonomy CRUD: `getTaxonomies`, `createTaxonomy`, `updateTaxonomy`, `deleteTaxonomy`
+ * - Product CRUD: `getProducts`, `getProductById`, `createProduct`, `updateProduct`, `deleteProduct`
+ * - Admin Seed Reset: `resetMasterCatalog`
+ * - Add-on CRUD: `getAddons`, `getAddonById`, `createAddon`, `updateAddon`, `toggleAddonStatus`, `deleteAddon`
+ * - Hardware Fault CRUD: `getHardwareFaults`, `getHardwareFaultById`, `createHardwareFault`, `updateHardwareFault`, `deleteHardwareFault`
+ * - OEM Bay CRUD: `getOemBays`, `createOemBay`, `updateOemBay`, `deleteOemBay`
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_brand_master`, `retail_category_master`, `retail_reason_taxonomies`,
+ *   `retail_product_master`, `retail_lost_opportunities`, `retail_addon_services`,
+ *   `retail_hardware_faults`, `retail_oem_showroom_bays`, `ho_brand_oem_contracts`
+ *
+ * Service Dependencies:
+ * - `imago-finance-service` (`/api/finance/internal/parties/upsert-oem`)
+ * - `@image-mobiles-and-computers/event-bus` (`catalog.sku.upserted`)
+ * - `seedFootfallData`, `fetchOrgBranches`, `findBranchInList`, `emitDomainEvent`
+ */
 import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
@@ -9,6 +36,12 @@ import {
   emitDomainEvent
 } from '../../utils/serviceClients';
 
+/**
+ * Fires a non-blocking internal webhook to `imago-finance-service` to upsert the retail brand
+ * as an OEM party in the finance ledger. Skips in production if `INTERNAL_SERVICE_SECRET` is unset.
+ *
+ * @param brand - Brand identifier, uppercase code, and display name
+ */
 const syncRetailBrandToFinance = (brand: { id: string; code: string; name: string }) => {
   const financeUrl = process.env.FINANCE_SERVICE_URL || 'http://127.0.0.1:4009';
   const secret = process.env.INTERNAL_SERVICE_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'imago_internal_mesh_secret_2026');
@@ -34,6 +67,14 @@ const syncRetailBrandToFinance = (brand: { id: string; code: string; name: strin
 // 1. BRAND MASTER CONTROLLER
 // ==============================================================================
 
+/**
+ * Lists retail brands, filtering to active brands by default unless `include_inactive=true`.
+ *
+ * @param req - Express request with optional `include_inactive` and `tier` query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` ordered by `display_order`, `name`
+ * @throws {500} On database query failure
+ */
 export const getBrands = async (req: Request, res: Response) => {
   try {
     const { include_inactive, tier } = req.query;
@@ -60,6 +101,15 @@ export const getBrands = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Fetches a single retail brand by ID along with its count of active products.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When brand is not found
+ * @throws {500} On database query failure
+ */
 export const getBrandById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -74,6 +124,16 @@ export const getBrandById = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Creates a new retail brand (normalizing `code` to uppercase) and syncs it to Finance OEM parties.
+ *
+ * @param req - Express request with `body.code`, `body.name`, and optional `tier`, `category_focus`, `logo_url`, `display_order`
+ * @param res - Express response object
+ * @returns HTTP 201 with created brand record
+ * @throws {400} When `code` or `name` is missing
+ * @throws {409} On duplicate brand code or name (`ER_DUP_ENTRY`)
+ * @throws {500} On database failure
+ */
 export const createBrand = async (req: Request, res: Response) => {
   try {
     const { code, name, tier, category_focus, logo_url, display_order } = req.body;
@@ -101,6 +161,16 @@ export const createBrand = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Updates a retail brand, cascades `brand_name` changes to `retail_product_master`, and syncs
+ * the updated brand to Finance OEM parties.
+ *
+ * @param req - Express request with `params.id` and updatable brand fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with updated brand
+ * @throws {404} When brand is not found
+ * @throws {500} On database failure
+ */
 export const updateBrand = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -138,6 +208,15 @@ export const updateBrand = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Deletes a retail brand permanently, or soft-deactivates it (`is_active = FALSE`) if any
+ * products in `retail_product_master` reference it.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
+ */
 export const deleteBrand = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -158,6 +237,14 @@ export const deleteBrand = async (req: Request, res: Response) => {
 // 2. CATEGORY MASTER CONTROLLER
 // ==============================================================================
 
+/**
+ * Lists retail categories with optional `include_inactive`, `kiosk_only`, and `catalog_only` filters.
+ *
+ * @param req - Express request with optional boolean query flags
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` ordered by `display_order`, `name`
+ * @throws {500} On database failure
+ */
 export const getCategories = async (req: Request, res: Response) => {
   try {
     const { include_inactive, kiosk_only, catalog_only } = req.query;
@@ -180,6 +267,16 @@ export const getCategories = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Creates a new retail category with kiosk and catalog visibility flags.
+ *
+ * @param req - Express request with `body.code`, `body.name`, and optional display/visibility flags
+ * @param res - Express response object
+ * @returns HTTP 201 with created category record
+ * @throws {400} When `code` or `name` is missing
+ * @throws {409} On duplicate category code or name
+ * @throws {500} On database failure
+ */
 export const createCategory = async (req: Request, res: Response) => {
   try {
     const { code, name, icon, display_order, is_allowed_in_kiosk, is_allowed_in_catalog } = req.body;
@@ -212,6 +309,15 @@ export const createCategory = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Updates a retail category and cascades `category_name` changes to `retail_product_master`.
+ *
+ * @param req - Express request with `params.id` and updatable category fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with updated category
+ * @throws {404} When category is not found
+ * @throws {500} On database failure
+ */
 export const updateCategory = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -253,6 +359,14 @@ export const updateCategory = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Deletes a category permanently, or soft-deactivates it if associated products exist.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
+ */
 export const deleteCategory = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -272,6 +386,14 @@ export const deleteCategory = async (req: Request, res: Response) => {
 // 3. REASON TAXONOMIES CONTROLLER
 // ==============================================================================
 
+/**
+ * Lists lost-opportunity reason taxonomies, optionally filtered by `category` and `include_inactive`.
+ *
+ * @param req - Express request with optional `category` and `include_inactive` query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
+ */
 export const getTaxonomies = async (req: Request, res: Response) => {
   try {
     const { category, include_inactive } = req.query;
@@ -298,6 +420,17 @@ export const getTaxonomies = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Creates a new lost-opportunity reason taxonomy with UI prompt flags (`requires_competitor_info`,
+ * `requires_sku_info`, `requires_price_diff`).
+ *
+ * @param req - Express request with `category`, `code`, `label`, and prompt flags
+ * @param res - Express response object
+ * @returns HTTP 201 with created taxonomy record
+ * @throws {400} When `category`, `code`, or `label` is missing
+ * @throws {409} On duplicate taxonomy code
+ * @throws {500} On database failure
+ */
 export const createTaxonomy = async (req: Request, res: Response) => {
   try {
     const { category, code, label, requires_competitor_info, requires_sku_info, requires_price_diff, display_order } = req.body;
@@ -331,6 +464,14 @@ export const createTaxonomy = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Updates an existing lost-opportunity reason taxonomy.
+ *
+ * @param req - Express request with `params.id` and updatable taxonomy fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
+ */
 export const updateTaxonomy = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -356,6 +497,14 @@ export const updateTaxonomy = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Soft-deactivates a lost-opportunity reason taxonomy (`is_active = FALSE`).
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
+ */
 export const deleteTaxonomy = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -370,6 +519,15 @@ export const deleteTaxonomy = async (req: Request, res: Response) => {
 // 4. PRODUCT MASTER CONTROLLER
 // ==============================================================================
 
+/**
+ * Lists products from `retail_product_master` joined with brand logo and category icon,
+ * supporting `brand_id`, `category_id`, `search`, `include_inactive`, `limit`, and `offset`.
+ *
+ * @param req - Express request with filter and pagination query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
+ */
 export const getProducts = async (req: Request, res: Response) => {
   try {
     const { brand_id, category_id, search, include_inactive, limit = '100', offset = '0' } = req.query;
@@ -411,6 +569,15 @@ export const getProducts = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Fetches a single product by ID with joined brand and category metadata.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When product is not found
+ * @throws {500} On database failure
+ */
 export const getProductById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -431,6 +598,18 @@ export const getProductById = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Creates a new product/SKU in `retail_product_master`, auto-generating a canonical `SKU-...`
+ * code if omitted, enforcing stock-threshold ordering (`min <= reorder <= max`), defaulting
+ * `cost_price` to 82% of MSRP when omitted, and publishing `catalog.sku.upserted` to the EventBus.
+ *
+ * @param req - Express request with `brand_id`, `category_id`, `model_name`, pricing, stock, and buyback fields
+ * @param res - Express response object
+ * @returns HTTP 201 with created product record
+ * @throws {400} When required fields or foreign keys (`brand_id`, `category_id`) are invalid
+ * @throws {409} On duplicate SKU or model name
+ * @throws {500} On database failure
+ */
 export const createProduct = async (req: Request, res: Response) => {
   try {
     const {
@@ -582,6 +761,17 @@ export const createProduct = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Updates an existing product/SKU in `retail_product_master`, maintaining denormalized
+ * `brand_name` / `category_name` consistency and stock-threshold invariants
+ * (`min <= reorder <= max`), and publishes `catalog.sku.upserted` to the EventBus.
+ *
+ * @param req - Express request with `params.id` and updatable product fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with updated product
+ * @throws {404} When product is not found
+ * @throws {500} On database failure
+ */
 export const updateProduct = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -758,6 +948,15 @@ export const updateProduct = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Deletes a product permanently (and emits `catalog.sku.deleted`), or soft-deactivates it
+ * (`is_active = FALSE`) if referenced by `retail_lost_opportunities`.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
+ */
 export const deleteProduct = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -779,6 +978,15 @@ export const deleteProduct = async (req: Request, res: Response) => {
 // 5. SUPER ADMIN RESET / RE-SYNC CATALOG FROM JSON MASTER
 // ==============================================================================
 
+/**
+ * Super Admin endpoint to re-sync master brands, categories, taxonomies, and products from
+ * JSON seed definitions (`skipSample: true`).
+ *
+ * @param req - Express request
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On seed execution failure
+ */
 export const resetMasterCatalog = async (req: Request, res: Response) => {
   try {
     console.log('[Catalog Controller] Super Admin requested master seed reset/sync...');
@@ -793,6 +1001,15 @@ export const resetMasterCatalog = async (req: Request, res: Response) => {
 // 6. ADD-ON & WARRANTY SERVICES MASTER CRUD
 // ==============================================================================
 
+/**
+ * Lists warranty and protection add-on plans from `retail_addon_services`, optionally filtered
+ * by `include_inactive` and `category_focus` (always including `ALL` focus plans).
+ *
+ * @param req - Express request with optional `include_inactive` and `category_focus` query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
+ */
 export const getAddons = async (req: Request, res: Response) => {
   try {
     const includeInactive = req.query.include_inactive === 'true';
@@ -824,6 +1041,15 @@ export const getAddons = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Fetches a single add-on warranty/service plan by ID.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When add-on plan is not found
+ * @throws {500} On database failure
+ */
 export const getAddonById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -837,6 +1063,16 @@ export const getAddonById = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Creates a new add-on warranty/service plan in `retail_addon_services`.
+ *
+ * @param req - Express request with `code`, `name`, and optional `category_focus`, `description`, `price`, `display_order`, `is_active`
+ * @param res - Express response object
+ * @returns HTTP 201 with created add-on record
+ * @throws {400} When `code` or `name` is missing
+ * @throws {409} On duplicate add-on code
+ * @throws {500} On database failure
+ */
 export const createAddon = async (req: Request, res: Response) => {
   try {
     const { code, name, category_focus, description, price, display_order, is_active } = req.body;
@@ -871,6 +1107,16 @@ export const createAddon = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Updates an existing add-on warranty/service plan.
+ *
+ * @param req - Express request with `params.id` and updatable add-on fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When add-on plan is not found
+ * @throws {409} On duplicate add-on code
+ * @throws {500} On database failure
+ */
 export const updateAddon = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -913,6 +1159,15 @@ export const updateAddon = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Toggles the `is_active` boolean flag of an add-on warranty/service plan.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When add-on plan is not found
+ * @throws {500} On database failure
+ */
 export const toggleAddonStatus = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -927,6 +1182,14 @@ export const toggleAddonStatus = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Permanently deletes an add-on warranty/service plan by ID.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
+ */
 export const deleteAddon = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -937,6 +1200,15 @@ export const deleteAddon = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Lists hardware faults and symptoms from `retail_hardware_faults`, optionally filtered by
+ * `categoryId` (UUID or category code) and `search` text.
+ *
+ * @param req - Express request with optional `categoryId` and `search` query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, count, data }`
+ * @throws {500} On database failure
+ */
 // ── Hardware Faults & Symptoms Master (Track 32 Phase 6) ──
 export const getHardwareFaults = async (req: Request, res: Response) => {
   try {
@@ -965,6 +1237,15 @@ export const getHardwareFaults = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Fetches a single hardware fault definition by ID with joined category metadata.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {404} When hardware fault is not found
+ * @throws {500} On database failure
+ */
 export const getHardwareFaultById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -982,6 +1263,16 @@ export const getHardwareFaultById = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Creates a new hardware fault definition in `retail_hardware_faults`.
+ *
+ * @param req - Express request with `fault_code`, `fault_name`, `category_id`, and optional `severity`, `typical_symptom`, `recommended_service_code`
+ * @param res - Express response object
+ * @returns HTTP 201 with created hardware fault record
+ * @throws {400} When `fault_code`, `fault_name`, or `category_id` is missing
+ * @throws {409} On duplicate `fault_code`
+ * @throws {500} On database failure
+ */
 export const createHardwareFault = async (req: Request, res: Response) => {
   try {
     const { fault_code, fault_name, category_id, severity = 'MEDIUM', typical_symptom, recommended_service_code } = req.body;
@@ -1004,6 +1295,14 @@ export const createHardwareFault = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Updates an existing hardware fault definition.
+ *
+ * @param req - Express request with `params.id` and updatable fault fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }`
+ * @throws {500} On database failure
+ */
 export const updateHardwareFault = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -1037,6 +1336,14 @@ export const updateHardwareFault = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Permanently deletes a hardware fault definition by ID.
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
+ */
 export const deleteHardwareFault = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -1051,8 +1358,18 @@ export const deleteHardwareFault = async (req: Request, res: Response) => {
 // 7. SHOWROOM OEM BAYS & PLANOGRAM STANDARDS MASTER
 // ==============================================================================
 
+/** Default required audit photo angles when an OEM bay does not specify custom angles. */
 const DEFAULT_PHOTO_ANGLES = ['Front View', 'Main OEM Bay', 'Accessory Wall', 'Cash Counter'];
 
+/**
+ * Lists showroom OEM bays and planogram standards joined with brand master and active OEM
+ * contracts, enriched with resolved `branch_name` and normalized boolean/JSON fields.
+ *
+ * @param req - Express request with optional `branch_id`, `brand_id`, and `include_inactive`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, count, data }`
+ * @throws {500} On database or org-service failure
+ */
 export const getOemBays = async (req: Request, res: Response) => {
   try {
     const { branch_id, brand_id, include_inactive } = req.query;
@@ -1095,6 +1412,7 @@ export const getOemBays = async (req: Request, res: Response) => {
       fetchOrgBranches(extractAuthHeader(req))
     ]);
 
+    /** OEM showroom bay rows enriched with resolved branch names and normalized boolean/JSON fields. */
     const parsed = (rows || []).map((r: any) => ({
       ...r,
       branch_name: findBranchInList(branches, r.branch_id)?.name || r.branch_id,
@@ -1123,6 +1441,17 @@ export const getOemBays = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Registers a new OEM showroom bay and planogram compliance standard, auto-generating a
+ * `BAY-<BRANCH>-<BRAND>-<NN>` code if omitted and clamping `min_passing_score` to `[25, 100]`.
+ *
+ * @param req - Express request with `branch_id`, `brand_id`, `oem_program_name`, `bay_zone_identifier`, and compliance flags
+ * @param res - Express response object
+ * @returns HTTP 201 with created OEM bay record
+ * @throws {400} When required fields are missing or `brand_id` does not exist
+ * @throws {409} On duplicate `bay_code`
+ * @throws {500} On database failure
+ */
 export const createOemBay = async (req: Request, res: Response) => {
   try {
     const {
@@ -1235,6 +1564,15 @@ export const createOemBay = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Updates an existing OEM showroom bay and its planogram/audit compliance requirements.
+ *
+ * @param req - Express request with `params.id` and updatable bay fields
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with resolved `branch_name`
+ * @throws {404} When OEM bay is not found
+ * @throws {500} On database failure
+ */
 export const updateOemBay = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -1331,6 +1669,14 @@ export const updateOemBay = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Soft-deactivates an OEM showroom bay (`is_active = FALSE`).
+ *
+ * @param req - Express request with `params.id`
+ * @param res - Express response object
+ * @returns JSON confirmation message
+ * @throws {500} On database failure
+ */
 export const deleteOemBay = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;

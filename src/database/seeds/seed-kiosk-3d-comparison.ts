@@ -1,5 +1,34 @@
+/**
+ * @module database/seeds/seed-kiosk-3d-comparison
+ * @description
+ * Idempotent seeder for the In-Store 3D Sales Kiosk & Comparison Arena in
+ * `imago_footfall_db`.
+ *
+ * Provisions 4K touch kiosk hardware terminals, Head Office attract-loop
+ * campaigns, 3D GLB/USDZ model assets with PBR material & color-swatch
+ * configurations, and granular side-by-side product specification & benchmark
+ * matrices (Geekbench, 3DMark, NPU TOPS, camera, display, battery).
+ *
+ * Key exports:
+ * - `seedKiosk3DComparison`: Transactional seeder function (also runnable as CLI).
+ *
+ * Database tables touched:
+ * - `retail_kiosk_terminals`
+ * - `retail_kiosk_ho_campaigns`
+ * - `retail_kiosk_3d_assets`
+ * - `retail_kiosk_product_specs`
+ *
+ * Service dependencies: None (uses local MySQL `pool`).
+ */
 import { pool } from '../../config/db';
 
+/**
+ * Seeds kiosk hardware terminals, HO attract-loop campaigns, 3D GLB/USDZ asset
+ * metadata, and product comparison specifications inside a MySQL transaction.
+ *
+ * @returns Promise that resolves once all kiosk datasets are committed.
+ * @throws Re-throws any SQL error after rolling back the transaction.
+ */
 export async function seedKiosk3DComparison(): Promise<void> {
   const connection = await pool.getConnection();
   try {

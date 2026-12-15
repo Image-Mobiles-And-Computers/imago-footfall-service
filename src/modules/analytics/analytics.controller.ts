@@ -1,3 +1,27 @@
+/**
+ * @module AnalyticsController
+ * @description Provides showroom footfall, conversion rate, lost-opportunity Pareto, SKU loss
+ * drill-down, rule-based operational insights, cross-branch head-to-head comparison, sales
+ * associate performance telemetry, and stage-duration bottleneck analytics.
+ *
+ * Key Exports:
+ * - `getBranchLiveMetrics`
+ * - `getExecutiveLossAnalytics`
+ * - `getSkuLossDetails`
+ * - `getBranchInsights`
+ * - `getBranchComparison`
+ * - `getSalesAssociatesPerformance`
+ * - `getWalkoutReasonDrillDown`
+ * - `getStageDurationAnalytics`
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_walkin_sessions`, `retail_conversions`, `retail_lost_opportunities`,
+ *   `retail_reason_taxonomies`, `retail_product_master`, `retail_session_timeline`
+ *
+ * Service Dependencies:
+ * - `resolveBranchScope` for RBAC branch scoping
+ * - `fetchOrgBranches`, `fetchOrgUsers`, `findBranchInList`, `extractAuthHeader` from `serviceClients`
+ */
 import { Request, Response } from 'express';
 import { pool } from '../../config/db';
 import { AuthRequest } from '../../middleware/auth';
@@ -9,6 +33,16 @@ import {
   findBranchInList
 } from '../../utils/serviceClients';
 
+/**
+ * Fetches today's (or specified `date`'s) live showroom metrics: walk-in counts, conversions,
+ * lost opportunities, active floor count, average dwell time, revenue billed, unassisted
+ * alerts (>= 5 min in `ENTERED`), and top-10 lost-reason Pareto breakdown.
+ *
+ * @param req - Authenticated request with optional `branch_id` and `date` (`YYYY-MM-DD`) query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with live branch KPIs
+ * @throws {500} On database query failure
+ */
 export const getBranchLiveMetrics = async (req: AuthRequest, res: Response) => {
   try {
     const { branch_id, date } = req.query;
@@ -115,6 +149,16 @@ export const getBranchLiveMetrics = async (req: AuthRequest, res: Response) => {
   }
 };
 
+/**
+ * Computes executive-level loss & conversion telemetry over a rolling `days` window (default 7):
+ * cross-branch footfall/conversion/revenue heatmap, top-10 lost-revenue SKUs, root-cause category
+ * Pareto, and actionable physical `STOCK_%` stockout alerts paired with central warehouse routing.
+ *
+ * @param req - Authenticated request with optional `branch_id` and `days` query params
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` containing heatmap, lost SKUs, Pareto, and stockout alerts
+ * @throws {500} On database or org-service lookup failure
+ */
 export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response) => {
   try {
     const { branch_id, days = '7' } = req.query;
@@ -143,6 +187,7 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
     const filteredOrgBranches = targetBranchId
       ? orgBranches.filter((b: any) => b.id === targetBranchId || b.code === targetBranchId)
       : orgBranches;
+    /** Per-branch footfall, conversion, and revenue summary rows sorted by descending footfall. */
     const branchStats = filteredOrgBranches
       .map((b: any) => {
         const agg = aggByBranch.get(String(b.id)) || aggByBranch.get(String(b.code)) || {};
@@ -216,6 +261,7 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
     const [categoryPareto]: any = await pool.query(paretoQuery, paretoParams);
 
     // 4. Resolve Central Warehouse / DC from org branches
+    /** Central warehouse or distribution center branch matched from org branches. */
     const whMatch = orgBranches.find(
       (b: any) =>
         String(b.code || '').toUpperCase().includes('WH') ||
@@ -268,6 +314,7 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
        LIMIT 15
     `;
     const [rawStockoutRows]: any = await pool.query(stockoutQuery, stockoutQueryParams);
+    /** Raw stockout aggregation rows enriched with destination showroom metadata. */
     const stockoutRows = rawStockoutRows.map((row: any) => {
       const br = findBranchInList(orgBranches, row.branch_id);
       return {
@@ -281,6 +328,7 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
       };
     });
 
+    /** Actionable SKU stockout alert payloads pairing showroom demand with source warehouse coordinates. */
     const stockoutAlerts = stockoutRows.map((row: any) => ({
       sku_name: row.sku_name,
       brand_name: row.brand_name,
@@ -334,6 +382,17 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
   }
 };
 
+/**
+ * Returns a detailed lost-opportunity drill-down for a specific SKU (`sku_name`), including
+ * catalog metadata, individual lost-session incidents, per-branch loss breakdown, and reason
+ * taxonomy Pareto over the requested `days` window.
+ *
+ * @param req - Authenticated request with required `sku_name` and optional `days`, `branch_id`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with incident list, branch breakdown, and reason Pareto
+ * @throws {400} When `sku_name` query parameter is missing
+ * @throws {500} On database query failure
+ */
 export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
   try {
     const { sku_name, days = '7', branch_id } = req.query;
@@ -393,6 +452,7 @@ export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
        ORDER BY l.logged_at DESC`,
       incidentsParams
     );
+    /** Lost-opportunity incident rows enriched with resolved branch name and code. */
     const incidents = rawIncidents.map((r: any) => {
       const br = findBranchInList(orgBranches, r.branch_id);
       return {
@@ -427,6 +487,7 @@ export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
        ORDER BY lost_count DESC`,
       branchParams
     );
+    /** Per-branch breakdown of lost-opportunity counts, stockouts, and price losses. */
     const branchBreakdown = rawBranchBreakdown.map((r: any) => {
       const br = findBranchInList(orgBranches, r.branch_id);
       return {
@@ -465,6 +526,7 @@ export const getSkuLossDetails = async (req: AuthRequest, res: Response) => {
     // Calculate executive summary metrics
     const unitPrice = productMeta ? parseFloat(productMeta.msrp || 0) : 0;
     const estimatedLoss = unitPrice > 0 ? incidents.length * unitPrice : incidents.reduce((sum: number, inc: any) => sum + parseFloat(inc.quoted_price || 0), 0);
+    /** Total dwell time in minutes across all recorded loss incidents for this SKU. */
     const dwellSum = incidents.reduce((sum: number, inc: any) => sum + (inc.dwell_minutes ? Number(inc.dwell_minutes) : 0), 0);
     const avgDwell = incidents.length > 0 ? Math.round(dwellSum / incidents.length) : 0;
 
@@ -496,18 +558,31 @@ const TARGET_CR = 28.0;
 const FAST_GREET_SECONDS = 180; // 3-minute engagement SLA
 const MIN_SAMPLE = 3;           // minimum records before an insight is considered meaningful
 
+/** Single operational strength or conversion opportunity surfaced by the rule engine. */
 type Insight = { key: string; text: string; metric: string; weight: number };
 
+/** Coerce nullable SQL numeric values to finite numbers (default 0). */
 const n = (v: any) => Number(v) || 0;
+/** Compute percentage `(num / den) * 100`, guarding against division by zero. */
 const pct = (num: number, den: number) => (den > 0 ? (num / den) * 100 : 0);
+/** Format a 24-hour integer (`0..23`) into 12-hour `h:00 AM/PM` display string. */
 const fmtHour = (h: number) => {
   const hh = ((h % 24) + 24) % 24;
   const suffix = hh >= 12 ? 'PM' : 'AM';
   const h12 = hh % 12 === 0 ? 12 : hh % 12;
   return `${h12}:00 ${suffix}`;
 };
+/** Format a numeric amount in Indian Rupee notation (`₹1,23,456`). */
 const inr = (v: number) => `₹${Math.round(v).toLocaleString('en-IN')}`;
 
+/**
+ * Aggregates core walk-in session and conversion metrics for either a single branch or
+ * the entire network over the trailing `daysNum` days.
+ *
+ * @param daysNum - Lookback window in days
+ * @param branchId - Optional branch UUID/code; omit for network-wide baseline
+ * @returns Aggregated footfall, conversion, greeting-SLA, repeat-visitor, and ticket metrics
+ */
 async function getCoreAggregates(daysNum: number, branchId?: string) {
   const branchClause = branchId ? ' AND s.branch_id = ?' : '';
   const params: any[] = branchId ? [daysNum, branchId] : [daysNum];
@@ -573,6 +648,17 @@ async function getCoreAggregates(daysNum: number, branchId?: string) {
   };
 }
 
+/**
+ * Generates data-driven showroom strengths and conversion opportunity areas by benchmarking
+ * a branch's live walk-in, greeting SLA, hourly walkout profile, add-on attach, and ticket
+ * metrics against the 28% target and network-wide averages.
+ *
+ * @param req - Authenticated request with `branch_id` and optional `days` (default 7)
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with top 4 ranked `strengths` and `opportunities`
+ * @throws {400} When `branch_id` cannot be resolved
+ * @throws {500} On database query failure
+ */
 export const getBranchInsights = async (req: AuthRequest, res: Response) => {
   try {
     const { branch_id, days = '7' } = req.query;
@@ -601,6 +687,7 @@ export const getBranchInsights = async (req: AuthRequest, res: Response) => {
        ORDER BY hr`,
       [branchId, daysNum]
     );
+    /** Hourly walk-in, conversion, and walkout counts for the branch. */
     const hourly = (hourlyRows as any[]).map(h => ({
       hour: n(h.hr), footfall: n(h.footfall), conversions: n(h.conversions), lost: n(h.lost)
     }));
@@ -608,8 +695,11 @@ export const getBranchInsights = async (req: AuthRequest, res: Response) => {
     // Sliding 3-hour window with the most walkouts
     let peakWindow: { start: number; end: number; footfall: number; lost: number; walkout_rate: number } | null = null;
     for (const h of hourly) {
+      /** Hourly buckets falling within the 3-hour sliding window starting at `h.hour`. */
       const win = hourly.filter(x => x.hour >= h.hour && x.hour < h.hour + 3);
+      /** Total footfall across the 3-hour sliding window. */
       const ff = win.reduce((a, x) => a + x.footfall, 0);
+      /** Total walkouts (`LOST` sessions) across the 3-hour sliding window. */
       const lost = win.reduce((a, x) => a + x.lost, 0);
       if (lost > 0 && (!peakWindow || lost > peakWindow.lost)) {
         peakWindow = { start: h.hour, end: h.hour + 3, footfall: ff, lost, walkout_rate: pct(lost, ff) };
@@ -633,6 +723,7 @@ export const getBranchInsights = async (req: AuthRequest, res: Response) => {
        LIMIT 5`,
       [branchId, daysNum]
     );
+    /** Sum of logged lost-opportunity counts across the top 5 reason categories. */
     const loggedLost = (reasonRows as any[]).reduce((a, r) => a + n(r.count), 0);
     const [loggedTotalRows]: any = await pool.query(
       `SELECT COUNT(*) AS cnt FROM retail_lost_opportunities l
@@ -857,6 +948,12 @@ export const getBranchInsights = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    /**
+     * Sorts insights by descending weight and returns the top 4 entries.
+     *
+     * @param list - Unsorted list of strength or opportunity insights
+     * @returns Top 4 highest-weighted insights
+     */
     const rank = (list: Insight[]) => list.sort((a, b) => b.weight - a.weight).slice(0, 4);
 
     res.json({
@@ -886,6 +983,18 @@ export const getBranchInsights = async (req: AuthRequest, res: Response) => {
 // ==============================================================================
 // Touchpoint E: Cross-Branch Head-to-Head & Benchmark Comparison (Executive)
 // ==============================================================================
+/**
+ * Performs a head-to-head telemetry comparison between a primary branch and a secondary branch
+ * (or `NETWORK_AVG`), computing conversion/revenue/ticket/greet-speed deltas and an executive
+ * verdict (`OUTPERFORMING`, `NEEDS_WORK`, or `PARITY`). Store managers are RBAC-locked to
+ * their own branch as primary.
+ *
+ * @param req - Authenticated request with `primary_branch_id`, `secondary_branch_id`, `days`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with primary/secondary telemetry, variance, and verdict
+ * @throws {403} When a non-global user requests a primary branch other than their own
+ * @throws {500} On database or org-service failure
+ */
 export const getBranchComparison = async (req: AuthRequest, res: Response) => {
   try {
     const { primary_branch_id, secondary_branch_id = 'NETWORK_AVG', days = '7' } = req.query;
@@ -921,6 +1030,12 @@ export const getBranchComparison = async (req: AuthRequest, res: Response) => {
     const secondaryId = (secondary_branch_id as string) || 'NETWORK_AVG';
 
     // Helper to calculate telemetry
+    /**
+     * Computes footfall, conversion, revenue, ticket, and greet-speed telemetry for a branch or `NETWORK_AVG`.
+     *
+     * @param bId - Branch UUID/code or `'NETWORK_AVG'`
+     * @returns Telemetry summary and branch metadata
+     */
     const computeTelemetry = async (bId: string) => {
       const isNet = bId === 'NETWORK_AVG';
       let bMeta: any = { id: 'NETWORK_AVG', name: 'Enterprise Network Average', code: 'NETWORK', city: 'All Locations' };
@@ -1076,6 +1191,17 @@ export const getBranchComparison = async (req: AuthRequest, res: Response) => {
 // ==============================================================================
 // Touchpoint F: Store Sales Team Performance & Rep Telemetry (Store Manager)
 // ==============================================================================
+/**
+ * Returns per-associate floor performance telemetry (walk-ins handled, conversions, conversion rate,
+ * revenue, average ticket, greeting speed, top loss reason, and coaching/recognition tags) for a
+ * branch over the trailing `days` window.
+ *
+ * @param req - Authenticated request with optional `branch_id` and `days` (default 7)
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with branch metadata, store benchmark, and associate list
+ * @throws {403} When a non-global user attempts to view another branch's staff
+ * @throws {500} On database or org-service failure
+ */
 export const getSalesAssociatesPerformance = async (req: AuthRequest, res: Response) => {
   try {
     const { branch_id, days = '7' } = req.query;
@@ -1142,6 +1268,7 @@ export const getSalesAssociatesPerformance = async (req: AuthRequest, res: Respo
       [targetBranchId, daysNum]
     );
     const aggByEmp = new Map<string, any>(sessionAggRows.map((r: any) => [String(r.employee_id), r]));
+    /** Active sales-related users belonging to the target branch. */
     const branchSalesUsers = orgUsers.filter(
       (u: any) =>
         u.branch_id === targetBranchId &&
@@ -1149,6 +1276,7 @@ export const getSalesAssociatesPerformance = async (req: AuthRequest, res: Respo
         (!u.designation_title || String(u.designation_title).toLowerCase().includes('sales') || aggByEmp.has(String(u.id)))
     );
 
+    /** Per-associate walk-in, conversion, revenue, and greeting SLA metrics sorted by conversions. */
     const associateRows = branchSalesUsers
       .map((u: any) => {
         const agg = aggByEmp.get(String(u.id)) || {};
@@ -1177,8 +1305,11 @@ export const getSalesAssociatesPerformance = async (req: AuthRequest, res: Respo
       );
 
     // Compute store benchmark
+    /** Total walk-in sessions handled across all branch sales associates. */
     const totalHandled = associateRows.reduce((a: number, r: any) => a + Number(r.handled_walkins), 0);
+    /** Total converted sessions across all branch sales associates. */
     const totalConv = associateRows.reduce((a: number, r: any) => a + Number(r.conversions), 0);
+    /** Total revenue generated across all branch sales associates. */
     const totalRev = associateRows.reduce((a: number, r: any) => a + Number(r.total_revenue), 0);
     const storeBenchmark = {
       conversion_rate: totalHandled > 0 ? Number(((totalConv / totalHandled) * 100).toFixed(1)) : 28.0,
@@ -1246,6 +1377,16 @@ export const getSalesAssociatesPerformance = async (req: AuthRequest, res: Respo
   }
 };
 
+/**
+ * Drills down into individual lost-opportunity sessions matching a walkout reason (`taxonomy_id`,
+ * `code`, or `reason_label`), enriched with branch metadata and estimated opportunity value.
+ *
+ * @param req - Authenticated request with one of `code`, `reason_label`, or `taxonomy_id`, plus optional `branch_id`, `date`, `days`
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with matching lost-opportunity sessions (limit 100)
+ * @throws {400} When none of `code`, `reason_label`, or `taxonomy_id` is provided
+ * @throws {500} On database query failure
+ */
 export const getWalkoutReasonDrillDown = async (req: AuthRequest, res: Response) => {
   try {
     const { code, reason_label, taxonomy_id, branch_id, date, days } = req.query;
@@ -1321,6 +1462,7 @@ export const getWalkoutReasonDrillDown = async (req: AuthRequest, res: Response)
       pool.query(query, params),
       fetchOrgBranches(extractAuthHeader(req))
     ]);
+    /** Lost-opportunity drill-down rows enriched with resolved branch names and codes. */
     const rows = rawRows.map((r: any) => {
       const br = findBranchInList(orgBranches, r.branch_id) || findBranchInList(orgBranches, r.session_branch_id);
       return {
@@ -1331,6 +1473,7 @@ export const getWalkoutReasonDrillDown = async (req: AuthRequest, res: Response)
     });
 
     const totalLost = rows.length;
+    /** Aggregate estimated opportunity value across all matching lost-opportunity sessions. */
     const totalBudget = rows.reduce((acc: number, r: any) => acc + (Number(r.customer_budget) || Number(r.quoted_price) || 0), 0);
 
     res.json({
@@ -1351,7 +1494,14 @@ export const getWalkoutReasonDrillDown = async (req: AuthRequest, res: Response)
 
 /**
  * GET /api/footfall/analytics/stage-durations
- * Computes elapsed time in-between every walk-in status / milestone by branch.
+ * Computes elapsed time in-between every walk-in status / milestone by branch, aggregates
+ * transition percentiles (avg, median, p90, min, max) from `retail_session_timeline`,
+ * identifies the primary bottleneck stage, and returns slowest SLA outlier sessions.
+ *
+ * @param req - Authenticated request with optional `branch_id`, `days` (default 30 or `ALL`), `outcome` (`ALL`|`CONVERTED`|`LOST`|`ACTIVE`)
+ * @param res - Express response object
+ * @returns JSON `{ success: true, data }` with `summary`, `byBranch`, `transitions`, and `outliers`
+ * @throws {500} On database query failure
  */
 export const getStageDurationAnalytics = async (req: AuthRequest, res: Response) => {
   try {
@@ -1420,6 +1570,7 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
        ORDER BY s.entered_at DESC`,
       params
     );
+    /** Walk-in session stage duration rows enriched with resolved branch code, name, and city. */
     const sessionRows = rawSessionRows.map((r: any) => {
       const br = findBranchInList(orgBranches, r.branch_id);
       return {
@@ -1431,15 +1582,33 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
       };
     });
 
+    /**
+     * Computes the rounded arithmetic mean of non-negative finite numbers, or `null` if empty.
+     *
+     * @param vals - Array of nullable duration values
+     * @returns Rounded average or `null`
+     */
     const calcAvg = (vals: Array<number | null | undefined>): number | null => {
       const valid = vals.filter((v): v is number => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) >= 0).map(Number);
       if (valid.length === 0) return null;
       return Math.round(valid.reduce((a, b) => a + b, 0) / valid.length);
     };
 
+    /**
+     * Counts non-null, finite, non-negative values in a stage duration array.
+     *
+     * @param vals - Array of nullable duration values
+     * @returns Count of valid numeric samples
+     */
     const countValid = (vals: Array<number | null | undefined>): number =>
       vals.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) >= 0).length;
 
+    /**
+     * Identifies the stage with the highest positive average duration as the primary bottleneck.
+     *
+     * @param stages - List of stage labels and average durations in seconds
+     * @returns Bottleneck stage label and duration, or `{ label: 'N/A', sec: null }`
+     */
     const pickBottleneck = (stages: Array<{ label: string; sec: number | null }>) => {
       const valid = stages.filter((s) => s.sec !== null && s.sec > 0) as Array<{ label: string; sec: number }>;
       if (valid.length === 0) return { label: 'N/A', sec: null };
@@ -1455,6 +1624,7 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
       branchMap.get(key)!.push(r);
     }
 
+    /** Per-branch stage duration averages, outcome counts, and bottleneck summary sorted by session volume. */
     const byBranch = Array.from(branchMap.entries())
       .map(([branchKey, rows]) => {
         const sample = rows[0];
@@ -1463,8 +1633,11 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
         const consult = calcAvg(rows.map((r) => r.consult_sec));
         const checkout = calcAvg(rows.map((r) => r.checkout_sec));
         const totalAvg = calcAvg(rows.map((r) => r.total_sec));
+        /** Sessions in this branch that resulted in `CONVERTED`. */
         const convertedRows = rows.filter((r) => r.status === 'CONVERTED');
+        /** Sessions in this branch that resulted in `LOST`. */
         const lostRows = rows.filter((r) => r.status === 'LOST');
+        /** Sessions in this branch currently in an active floor state. */
         const activeRows = rows.filter((r) => ['ENTERED', 'ENGAGED', 'PENDING_SALES_COMMAND', 'CHECKOUT_INITIATED'].includes(r.status));
         const bottleneck = pickBottleneck([
           { label: 'Entry → Assign', sec: entryToAssign },
@@ -1505,7 +1678,9 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
     const overallAssignAccept = calcAvg(sessionRows.map((r: any) => r.assign_to_accept_sec));
     const overallConsult = calcAvg(sessionRows.map((r: any) => r.consult_sec));
     const overallCheckout = calcAvg(sessionRows.map((r: any) => r.checkout_sec));
+    /** All `CONVERTED` sessions across the scoped dataset. */
     const overallConverted = sessionRows.filter((r: any) => r.status === 'CONVERTED');
+    /** All `LOST` sessions across the scoped dataset. */
     const overallLost = sessionRows.filter((r: any) => r.status === 'LOST');
     const overallBottleneck = pickBottleneck([
       { label: 'Entry → Assign', sec: overallEntryAssign },
@@ -1531,6 +1706,7 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
        ORDER BY ev.session_id, ev.created_at ASC`,
       params
     );
+    /** Session timeline transition events enriched with resolved branch code and name. */
     const timelineRows = rawTimelineRows.map((ev: any) => {
       const br = findBranchInList(orgBranches, ev.branch_id);
       return {
@@ -1573,14 +1749,23 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
       transitionBuckets.get(bucketKey)!.durations.push(diffSec);
     }
 
+    /**
+     * Returns the value at percentile `p` (`0..1`) from a pre-sorted numeric array.
+     *
+     * @param sorted - Ascending-sorted array of durations
+     * @param p - Percentile fraction between 0 and 1
+     * @returns Value at the requested percentile, or `0` if empty
+     */
     const percentile = (sorted: number[], p: number) => {
       if (sorted.length === 0) return 0;
       const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
       return sorted[idx];
     };
 
+    /** Aggregated stage transition duration distributions (avg, median, p90, min, max) per branch and stage pair. */
     const transitions = Array.from(transitionBuckets.values())
       .map((b) => {
+        /** Ascending-sorted transition durations in seconds for percentile calculation. */
         const sorted = [...b.durations].sort((x, y) => x - y);
         const avg = Math.round(sorted.reduce((sum, x) => sum + x, 0) / sorted.length);
         return {
@@ -1600,6 +1785,7 @@ export const getStageDurationAnalytics = async (req: AuthRequest, res: Response)
 
     // Top SLA outliers (sessions with slowest entry->assign, accept, or total dwell)
     const outlierLimit = Math.min(500, Math.max(15, parseInt(String(req.query.outlier_limit || '200'), 10) || 200));
+    /** Slowest walk-in sessions sorted by descending total dwell duration. */
     const outliers = [...sessionRows]
       .sort((a: any, b: any) => (Number(b.total_sec) || 0) - (Number(a.total_sec) || 0))
       .slice(0, outlierLimit)

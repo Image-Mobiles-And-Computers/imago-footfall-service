@@ -1,7 +1,31 @@
+/**
+ * @module SalesCommandController
+ * @description Express HTTP controller for Head Office (HO) Sales Command endpoints: branch
+ * targets, live pacing, OEM rebate contracts & promoter productivity, brand specialists,
+ * <60s SLA discount exception tickets, Spiff booster campaigns & payroll sync, and unified
+ * Greeting/Kiosk fleet broadcasts.
+ *
+ * Key Exports:
+ * - `SalesCommandController` class
+ * - `salesCommandController` singleton instance
+ *
+ * DB Tables / Schemas Touched:
+ * - Delegates all persistence and cross-service queries to `salesCommandService`
+ *
+ * Service Dependencies:
+ * - `salesCommandService`
+ */
 import { Request, Response } from 'express';
 import { salesCommandService } from './sales.service';
 
+/** HTTP controller exposing Head Office Sales Command endpoints. */
 export class SalesCommandController {
+  /**
+   * Fetches branch revenue/unit targets for the requested `fiscal_month` (default `'2026-10'`).
+   * @param req - Express request with optional `query.fiscal_month`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getTargets(req: Request, res: Response) {
     try {
       const fiscalMonth = (req.query.fiscal_month as string) || '2026-10';
@@ -19,6 +43,13 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Batch upserts showroom branch quotas for a fiscal month and returns refreshed pacing telemetry.
+   * @param req - Express request with `body.fiscal_month` and `body.targets` array
+   * @param res - Express response object
+   * @throws {400} When `targets` is not a non-empty array
+   * @throws {500} On service failure
+   */
   async upsertTargets(req: Request, res: Response) {
     try {
       const { fiscal_month, targets } = req.body;
@@ -48,6 +79,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Discovers available fiscal months with live POS conversions or configured targets.
+   * @param _req - Unused Express request
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getAvailableMonths(_req: Request, res: Response) {
     try {
       const data = await salesCommandService.getAvailableFiscalMonths();
@@ -61,6 +98,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Returns real-time multi-branch revenue pacing, Deal Desk SLA metrics, and hourly velocity.
+   * @param req - Express request with optional `query.fiscal_month` and `query.branch_id`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getPacing(req: Request, res: Response) {
     try {
       const fiscalMonth = (req.query.fiscal_month as string) || 'ALL';
@@ -76,6 +119,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Returns the OEM brand contracts and rebate qualification dashboard for a fiscal quarter.
+   * @param req - Express request with optional `query.fiscal_quarter`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getOemRebates(req: Request, res: Response) {
     try {
       const now = new Date();
@@ -92,6 +141,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Returns drill-down POS sales transactions contributing to an OEM brand's quarterly rebate.
+   * @param req - Express request with optional `brand_id`, `brand_name`, `fiscal_quarter`, `year`, `month`, `employee_id`, `branch_id`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getOemSalesDetails(req: Request, res: Response) {
     try {
       const now = new Date();
@@ -112,6 +167,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Returns OEM brand promoter productivity metrics scoped by branch and fiscal quarter.
+   * @param req - Express request with optional `branch_id` and `fiscal_quarter`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getPromoterProductivity(req: Request, res: Response) {
     try {
       const branchId = (req.query.branch_id as string) || (req as any).branchScope?.targetBranchId;
@@ -127,6 +188,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Creates a new OEM brand rebate contract.
+   * @param req - Express request carrying contract payload
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async createOemContract(req: Request, res: Response) {
     try {
       const result = await salesCommandService.createOemContract(req.body);
@@ -140,6 +207,13 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Updates an existing OEM brand rebate contract by ID.
+   * @param req - Express request with `params.id` and updatable contract fields
+   * @param res - Express response object
+   * @throws {404} When contract is not found
+   * @throws {500} On service failure
+   */
   async updateOemContract(req: Request, res: Response) {
     try {
       const id = String(req.params.id);
@@ -157,6 +231,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Lists brand specialists and OEM promoter assignments filtered by branch or brand.
+   * @param req - Express request with optional `query.branch_id` and `query.brand_id`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   // ── Brand Specialists & Promoter Assignments ────────────────────────
   async getBrandSpecialists(req: Request, res: Response) {
     try {
@@ -173,6 +253,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Updates or creates a brand partner specialist assignment for an employee.
+   * @param req - Express request with `params.employeeId` and assignment payload
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async updateBrandSpecialist(req: Request, res: Response) {
     try {
       const employeeId = String(req.params.employeeId);
@@ -188,6 +274,13 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Creates a remote price-exception discount approval ticket with a 60-second SLA.
+   * @param req - Express request with `branch_id`, `product_name`, `mrp`, `requested_discount`, and optional session/customer fields
+   * @param res - Express response object
+   * @throws {400} When required fields are missing
+   * @throws {500} On service failure
+   */
   // ── Remote Price Exception & Discount Approval Tickets (<60s SLA) ───
   async createTicket(req: Request, res: Response) {
     try {
@@ -243,6 +336,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Lists all pending price-exception tickets awaiting HO decision.
+   * @param req - Express request
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getPendingTickets(req: Request, res: Response) {
     try {
       const tickets = await salesCommandService.getPendingDiscountTickets();
@@ -256,6 +355,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Lists recently resolved price-exception tickets (up to `limit`, default 30).
+   * @param req - Express request with optional `query.limit`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getResolvedTickets(req: Request, res: Response) {
     try {
       const limit = parseInt(req.query.limit as string, 10) || 30;
@@ -270,6 +375,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Fetches the latest discount ticket linked to a walk-in session ID.
+   * @param req - Express request with `params.sessionId`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getTicketBySession(req: Request, res: Response) {
     try {
       const sessionId = String(req.params.sessionId);
@@ -284,6 +395,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Fetches a single discount ticket by UUID.
+   * @param req - Express request with `params.id`
+   * @param res - Express response object
+   * @throws {404} When ticket is not found
+   */
   async getTicketByIdEndpoint(req: Request, res: Response) {
     try {
       const ticket = await salesCommandService.getTicketById(String(req.params.id));
@@ -293,6 +410,13 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Verifies and fetches a discount ticket by its authorization code.
+   * @param req - Express request with `params.code` or `query.code`
+   * @param res - Express response object
+   * @throws {404} When authorization code is not found
+   * @throws {500} On service failure
+   */
   async getTicketByAuthCode(req: Request, res: Response) {
     try {
       const code = String(req.params.code || req.query.code || '');
@@ -307,6 +431,13 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Records an HO decision (`APPROVE`, `COUNTER_OFFER`, or `REJECT`) on a price-exception ticket.
+   * @param req - Express request with `params.id` and `body.action`, `approved_discount`, `counter_bundle_notes`
+   * @param res - Express response object
+   * @throws {400} When `action` is invalid
+   * @throws {500} On service failure
+   */
   async decideTicket(req: Request, res: Response) {
     try {
       const id = String(req.params.id);
@@ -337,6 +468,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Cancels a pending discount ticket and returns the linked walk-in session to `ENGAGED`.
+   * @param req - Express request with `params.id` and optional `body.reason`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async cancelTicket(req: Request, res: Response) {
     try {
       const id = String(req.params.id);
@@ -356,6 +493,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Lists active showroom walk-in sessions for live concession ticket linkage.
+   * @param req - Express request with optional `query.branch_id`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getActiveWalkins(req: Request, res: Response) {
     try {
       const branchId = req.query.branch_id ? String(req.query.branch_id) : undefined;
@@ -375,6 +518,12 @@ export class SalesCommandController {
   // PHASE 17.5: SPIFF BOOSTER CAMPAIGNS & LEADERBOARD CONTROLLER METHODS
   // ==============================================================================
 
+  /**
+   * Lists all Flash Spiff Booster campaigns with computed status and remaining budget.
+   * @param req - Express request
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getSpiffs(req: Request, res: Response) {
     try {
       const campaigns = await salesCommandService.getSpiffCampaigns();
@@ -389,6 +538,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Launches a new Flash Spiff Booster campaign.
+   * @param req - Express request carrying `CreateSpiffCampaignDTO`
+   * @param res - Express response object
+   * @throws {400} On validation or creation error
+   */
   async createSpiff(req: Request, res: Response) {
     try {
       const created = await salesCommandService.createSpiffCampaign({
@@ -406,6 +561,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Updates an existing Flash Spiff Booster campaign by ID.
+   * @param req - Express request with `params.id` and `UpdateSpiffCampaignDTO`
+   * @param res - Express response object
+   * @throws {400} On validation or update error
+   */
   async updateSpiff(req: Request, res: Response) {
     try {
       const id = req.params.id as string;
@@ -421,6 +582,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Returns the individual specialist Spiff leaderboard and top velocity brand.
+   * @param req - Express request with optional `query.campaign_id`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getSpiffLeaderboard(req: Request, res: Response) {
     try {
       const campaignId = req.query.campaign_id ? String(req.query.campaign_id) : undefined;
@@ -440,6 +607,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Returns the branch-level team Spiff leaderboard.
+   * @param req - Express request with optional `query.campaign_id`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getBranchSpiffLeaderboard(req: Request, res: Response) {
     try {
       const campaignId = req.query.campaign_id ? String(req.query.campaign_id) : undefined;
@@ -455,6 +628,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Syncs verified unprocessed Spiff accruals for a fiscal month to HR Payroll.
+   * @param req - Express request with optional `body.fiscal_month`
+   * @param res - Express response object
+   * @throws {500} On payroll sync failure
+   */
   async syncSpiffsToPayroll(req: Request, res: Response) {
     try {
       const fiscalMonth = (req.body.fiscal_month as string) || '2026-10';
@@ -472,6 +651,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Lists active retail showroom branches from the organization service.
+   * @param req - Express request
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getBranches(req: Request, res: Response) {
     try {
       const branches = await salesCommandService.getBranches();
@@ -490,6 +675,12 @@ export class SalesCommandController {
   // PHASE 17.6: UNIFIED FLEET BROADCAST BUNDLES & DUAL MONITOR
   // ==============================================================================
 
+  /**
+   * Lists unified Greeting + Kiosk broadcast bundles.
+   * @param req - Express request
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getBroadcastBundles(req: Request, res: Response) {
     try {
       const bundles = await salesCommandService.getBroadcastBundles();
@@ -504,6 +695,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Creates and dispatches a unified broadcast bundle to targeted Greeting and Kiosk terminals.
+   * @param req - Express request carrying `CreateBroadcastBundleDTO`
+   * @param res - Express response object
+   * @throws {400} On validation or dispatch error
+   */
   async createBroadcastBundle(req: Request, res: Response) {
     try {
       const created = await salesCommandService.createBroadcastBundle({
@@ -521,6 +718,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Returns the unified Greeting iPad + 4K Kiosk fleet health overview.
+   * @param req - Express request
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async getUnifiedFleetOverview(req: Request, res: Response) {
     try {
       const overview = await salesCommandService.getUnifiedFleetOverview();
@@ -534,6 +737,12 @@ export class SalesCommandController {
     }
   }
 
+  /**
+   * Refreshes the heartbeat timestamp of a Greeting or Kiosk terminal.
+   * @param req - Express request with `params.terminalId` (or `body.terminal_id`) and `body.type`
+   * @param res - Express response object
+   * @throws {500} On service failure
+   */
   async pingTerminal(req: Request, res: Response) {
     try {
       const terminalId = req.params.terminalId || req.body.terminal_id;

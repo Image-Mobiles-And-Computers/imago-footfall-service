@@ -1,3 +1,26 @@
+/**
+ * @module KioskService
+ * @description Core service for the Digital Showroom Kiosk: fetches 3D device catalogs enriched
+ * with Inventory Service SKU Master variants and live branch vault stock (with short TTL
+ * caches), manages kiosk touch sessions, comparison telemetry, associate paging, WhatsApp
+ * quotations, HO kiosk campaigns, remote fleet commands, and product governance CRUD.
+ *
+ * Key Exports:
+ * - `ProductCatalogItem` interface
+ * - `KioskBranchContext` interface
+ * - `KioskService` class
+ *
+ * DB Tables / Schemas Touched:
+ * - `retail_kiosk_3d_assets`, `retail_kiosk_product_specs`, `retail_kiosk_asset_sku_links`,
+ *   `retail_kiosk_terminals`, `retail_kiosk_sessions`, `retail_kiosk_comparisons`,
+ *   `retail_kiosk_assistance_requests`, `retail_kiosk_quotations`, `retail_kiosk_ho_campaigns`,
+ *   `retail_kiosk_remote_commands`, `retail_staff_floor_status`, `retail_category_master`,
+ *   `imago_inventory_db.inv_catalog_skus` (read fallback)
+ *
+ * Service Dependencies:
+ * - `imago-inventory-service` (`/api/inventory/internal/skus`, `/api/inventory/internal/vault-stock`)
+ * - `ComparisonEngine`, `variantGrouper`, `emitDomainEvent`
+ */
 import { pool } from '../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import { ComparisonEngine, SpecData } from './comparison.engine';
@@ -13,6 +36,7 @@ import {
 
 const INVENTORY_URL = process.env.INVENTORY_SERVICE_URL || 'http://127.0.0.1:4013';
 
+/** Hydrated 3D showroom product record including pricing, swatches, variant matrix, and specs. */
 export interface ProductCatalogItem {
   kioskAssetId?: string;
   sku: string;
@@ -58,21 +82,28 @@ export interface ProductCatalogItem {
   isActive?: boolean;
 }
 
+/** Resolved branch context for kiosk catalog stock enrichment. */
 export interface KioskBranchContext {
   branchId: string | null;
   branchCode: string | null;
   branchName: string;
 }
 
+/** Service for Digital Showroom Kiosk catalog, sessions, paging, quotes, and fleet management. */
 export class KioskService {
   private static skuMasterCache: { expiresAt: number; rows: SkuMasterInput[] } = { expiresAt: 0, rows: [] };
   private static vaultStockCache = new Map<string, { expiresAt: number; data: { branchId: string | null; branchCode: string | null; branchName: string; stockBySku: Record<string, number> } }>();
 
+  /** Clears the in-memory SKU Master (30s) and vault stock (15s) caches after mutations. */
   public static invalidateCaches(): void {
     this.skuMasterCache = { expiresAt: 0, rows: [] };
     this.vaultStockCache.clear();
   }
 
+  /**
+   * Fetches canonical SKU Master rows from `imago-inventory-service` (cached 30s),
+   * falling back to a direct read of `imago_inventory_db.inv_catalog_skus` if HTTP fails.
+   */
   private static async fetchSkuMasterRows(): Promise<SkuMasterInput[]> {
     if (Date.now() < this.skuMasterCache.expiresAt && this.skuMasterCache.rows.length > 0) {
       return this.skuMasterCache.rows;
@@ -98,6 +129,12 @@ export class KioskService {
     }
   }
 
+  /**
+   * Fetches live branch vault stock counts per SKU from `imago-inventory-service` (cached 15s).
+   *
+   * @param branchRef - Optional branch UUID or code
+   * @param skus - Optional list of SKU codes to scope the query
+   */
   private static async fetchVaultStock(
     branchRef?: string | null,
     skus?: string[]
@@ -278,6 +315,10 @@ export class KioskService {
     };
   }
 
+  /**
+   * Enriches catalog items in-place with grouped `colorSwatches`, `storageVariants`,
+   * `variantMatrix`, and `branchStockTotal` from SKU Master and live vault stock.
+   */
   private static async enrichItemsWithVaultAndVariants(
     items: ProductCatalogItem[],
     branchRef?: string | null
@@ -297,6 +338,7 @@ export class KioskService {
       if (matchedSkus.length > 0) {
         const grouped = groupSkusIntoVariants(matchedSkus, vaultStock.stockBySku);
         item.colorSwatches = grouped.colorSwatches.map((gs) => {
+          /** Existing color swatch entry matching this grouped color ID or name. */
           const existing = item.colorSwatches.find(
             (es) => es.color_id === gs.color_id || es.name.toLowerCase() === gs.name.toLowerCase()
           );
@@ -338,7 +380,13 @@ export class KioskService {
   }
 
   /**
-   * Fetch active kiosk catalog with 3D models, SKU Master variants, and live branch vault stock
+   * Fetches the active kiosk catalog with 3D models, SKU Master variants, and live branch vault stock.
+   * Resolves `branchRef` from `retail_kiosk_terminals` when only `kioskId` is provided.
+   *
+   * @param category - Optional category filter
+   * @param branchRef - Optional branch UUID or code
+   * @param kioskId - Optional kiosk terminal code or ID
+   * @returns `{ items, branchContext }`
    */
   public static async getCatalogWithBranch(
     category?: string,
@@ -390,25 +438,38 @@ export class KioskService {
     query += ' ORDER BY a.brand ASC, a.model_name ASC';
 
     const [rows]: any = await pool.query(query, params);
+    /** Mapped kiosk catalog product items before vault and variant enrichment. */
     const items: ProductCatalogItem[] = rows.map((r: any) => this.mapRowToProduct(r));
     const branchContext = await this.enrichItemsWithVaultAndVariants(items, resolvedBranchRef);
 
     return { items, branchContext };
   }
 
+  /**
+   * Convenience wrapper returning only the catalog items array from `getCatalogWithBranch`.
+   */
   public static async getCatalog(category?: string, branchRef?: string, kioskId?: string): Promise<ProductCatalogItem[]> {
     const res = await this.getCatalogWithBranch(category, branchRef, kioskId);
     return res.items;
   }
 
+  /**
+   * Generates a suggested kiosk 3D asset identity (`kioskAssetId`, `productFamilyKey`,
+   * `baseModelName`) and grouped variant matrix from a list of canonical SKU codes.
+   *
+   * @param skuCodes - Array of canonical SKU codes
+   * @returns Suggested asset metadata and grouped variants
+   */
   public static async suggestAssetFromSkus(skuCodes: string[]): Promise<any> {
     const cleanCodes = Array.from(new Set((skuCodes || []).map((s) => String(s).trim()).filter(Boolean)));
     const allSkus = await this.fetchSkuMasterRows();
+    /** Canonical SKU Master rows matching the requested SKU codes (excluding `SERVICE_REPAIR`). */
     const matched = allSkus.filter(
       (s) => cleanCodes.includes(s.sku_code) && String(s.category_code || '').toUpperCase() !== 'SERVICE_REPAIR'
     );
     const primary = matched[0];
     const [existingRows]: any = await pool.query('SELECT id FROM retail_kiosk_3d_assets');
+    /** Existing kiosk 3D asset IDs used to avoid collisions when generating a new asset ID. */
     const existingIds = (existingRows || []).map((r: any) => String(r.id));
     const identity = generateKioskAssetIdentity(
       primary?.brand_name || 'IMAGO',
@@ -492,6 +553,7 @@ export class KioskService {
     query += ' ORDER BY a.brand ASC, a.model_name ASC';
 
     const [rows]: any = await pool.query(query, params);
+    /** Mapped admin kiosk catalog items before vault and variant enrichment. */
     const items: ProductCatalogItem[] = rows.map((r: any) => this.mapRowToProduct(r));
     await this.enrichItemsWithVaultAndVariants(items, filter?.branchId || null);
     return items;
@@ -548,6 +610,7 @@ export class KioskService {
       }
       const masterRows = await this.fetchSkuMasterRows();
       const masterSet = new Set(masterRows.map((r) => String(r.sku_code).toUpperCase()));
+      /** Candidate SKU codes verified to exist in `inv_catalog_skus`. */
       const validCanonical = candidateSkus.filter((c) => masterSet.has(c.toUpperCase()));
       if (validCanonical.length === 0) {
         throw new Error('Selected SKU must exist in Product & SKU Master (inv_catalog_skus). Random unlinked SKUs are not permitted.');
@@ -894,7 +957,9 @@ export class KioskService {
    */
   public static async compareModels(skuA: string, skuB: string): Promise<any> {
     const catalog = await this.getCatalog();
+    /** First product model in the comparison pair. */
     const modelA = catalog.find(m => m.sku === skuA);
+    /** Second product model in the comparison pair. */
     const modelB = catalog.find(m => m.sku === skuB);
 
     if (!modelA || !modelB) {
