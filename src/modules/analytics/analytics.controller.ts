@@ -161,8 +161,13 @@ export const getBranchLiveMetrics = async (req: AuthRequest, res: Response) => {
  */
 export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response) => {
   try {
-    const { branch_id, days = '7' } = req.query;
+    const { branch_id, days = '7', startDate, endDate } = req.query;
     const daysNum = parseInt(days as string, 10) || 7;
+    const startStr = typeof startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(startDate) ? startDate : null;
+    const endStr = typeof endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(endDate) ? endDate : null;
+    const hasDateRange = Boolean(startStr && endStr && startStr <= endStr);
+    const dateCond = (col: string) => (hasDateRange ? `DATE(${col}) BETWEEN ? AND ?` : `${col} >= DATE_SUB(NOW(), INTERVAL ? DAY)`);
+    const dateParams = (): any[] => (hasDateRange ? [startStr, endStr] : [daysNum]);
     const { targetBranchId, isGlobal, branchName: scopedBranchName } = await resolveBranchScope(req, branch_id as string);
 
     const authHeader = extractAuthHeader(req);
@@ -170,7 +175,7 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
 
     // 1. Cross-Branch Heatmap & Ranking (narrowed to branch if selected)
     const sessionWhere = targetBranchId ? 'AND s.branch_id = ?' : '';
-    const sessionParams = targetBranchId ? [daysNum, targetBranchId] : [daysNum];
+    const sessionParams = targetBranchId ? [...dateParams(), targetBranchId] : [...dateParams()];
     const [branchAggRows]: any = await pool.query(
       `SELECT
          s.branch_id,
@@ -179,7 +184,7 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
          COALESCE(SUM(c.invoice_amount), 0) as total_revenue
        FROM retail_walkin_sessions s
        LEFT JOIN retail_conversions c ON s.id = c.session_id
-       WHERE s.entered_at >= DATE_SUB(NOW(), INTERVAL ? DAY) ${sessionWhere}
+       WHERE ${dateCond('s.entered_at')} ${sessionWhere}
        GROUP BY s.branch_id`,
       sessionParams
     );
@@ -221,9 +226,9 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
        FROM retail_lost_opportunities l
        LEFT JOIN retail_product_master p ON l.product_id = p.id
        JOIN retail_reason_taxonomies t ON l.taxonomy_id = t.id
-       WHERE l.logged_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+       WHERE ${dateCond('l.logged_at')}
     `;
-    const lostRevenueParams: any[] = [daysNum];
+    const lostRevenueParams: any[] = [...dateParams()];
     if (targetBranchId) {
       lostRevenueQuery += ' AND l.branch_id = ?';
       lostRevenueParams.push(targetBranchId);
@@ -240,16 +245,16 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
       SELECT 
          t.category,
          COUNT(l.id) as count,
-         ROUND(COUNT(l.id) * 100.0 / NULLIF((SELECT COUNT(*) FROM retail_lost_opportunities WHERE logged_at >= DATE_SUB(NOW(), INTERVAL ? DAY) ${targetBranchId ? 'AND branch_id = ?' : ''}), 0), 1) as percentage
+         ROUND(COUNT(l.id) * 100.0 / NULLIF((SELECT COUNT(*) FROM retail_lost_opportunities WHERE ${dateCond('logged_at')} ${targetBranchId ? 'AND branch_id = ?' : ''}), 0), 1) as percentage
        FROM retail_lost_opportunities l
        JOIN retail_reason_taxonomies t ON l.taxonomy_id = t.id
-       WHERE l.logged_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+       WHERE ${dateCond('l.logged_at')}
     `;
-    const paretoParams: any[] = [daysNum];
+    const paretoParams: any[] = [...dateParams()];
     if (targetBranchId) {
       paretoParams.push(targetBranchId);
     }
-    paretoParams.push(daysNum);
+    paretoParams.push(...dateParams());
     if (targetBranchId) {
       paretoQuery += ' AND l.branch_id = ?';
       paretoParams.push(targetBranchId);
@@ -300,9 +305,9 @@ export const getExecutiveLossAnalytics = async (req: AuthRequest, res: Response)
        LEFT JOIN retail_product_master p ON l.product_id = p.id
        JOIN retail_reason_taxonomies t ON l.taxonomy_id = t.id
        WHERE t.code LIKE 'STOCK_%'
-         AND l.logged_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+         AND ${dateCond('l.logged_at')}
     `;
-    const stockoutQueryParams: any[] = [daysNum];
+    const stockoutQueryParams: any[] = [...dateParams()];
     if (targetBranchId) {
       stockoutQuery += ' AND l.branch_id = ?';
       stockoutQueryParams.push(targetBranchId);
